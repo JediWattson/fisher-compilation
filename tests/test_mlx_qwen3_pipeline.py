@@ -155,3 +155,84 @@ def test_real_local_convert_fit_and_generate(tmp_path, monkeypatch, capsys):
     clean_out = capsys.readouterr().out
     assert "[compiled]" not in clean_out and "[top-5]" not in clean_out
     assert os.environ["MLX_ENABLE_TF32"] == "0"
+
+
+def test_speculative_decode_parity(tmp_path, monkeypatch):
+    """N-gram speculative decode must commit exactly the tokens the baseline
+    greedy loop produces, on a real fitted artifact (verify + KV rollback)."""
+    monkeypatch.setenv("MLX_ENABLE_TF32", "0")
+    from fisher_graph.mlx_executor import mlx_metal_is_usable
+    if not mlx_metal_is_usable():
+        pytest.skip("MLX/Metal is unavailable")
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    tokenizers = pytest.importorskip("tokenizers")
+    import mlx.core as mx
+
+    from fisher_graph.mlx_qwen3 import MLXQwen3
+    from fisher_graph.mlx_qwen3_pipeline import (
+        _dense_cache,
+        _greedy_continuation,
+        _ngram_draft,
+        _rollback_cache,
+    )
+
+    assert _ngram_draft([3, 4, 3, 4, 3], 8) == [4, 3]
+    assert _ngram_draft([1, 2, 3, 1, 2, 4], 4) == []
+    assert _ngram_draft([1, 2, 3, 4, 5], 4) == []
+    assert _ngram_draft([9], 4) == []
+
+    source = tmp_path / "hf"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(731)
+        config = transformers.Qwen3Config(
+            vocab_size=32, hidden_size=16, intermediate_size=32,
+            num_hidden_layers=2, num_attention_heads=4,
+            num_key_value_heads=2, head_dim=4, max_position_embeddings=64,
+            tie_word_embeddings=True, attention_dropout=0.0,
+            pad_token_id=0, eos_token_id=2,
+        )
+        model = transformers.Qwen3ForCausalLM(config).eval()
+    model.save_pretrained(source, safe_serialization=True)
+    del model
+    vocab = {"[PAD]": 0, "[UNK]": 1, "[EOS]": 2, **{f"word{i}": i for i in range(3, 32)}}
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab=vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=backend, pad_token="[PAD]", unk_token="[UNK]", eos_token="[EOS]",
+    )
+    tokenizer.save_pretrained(source)
+    fitted = tmp_path / "fitted"
+    assert main(["convert", "--hf-snapshot", str(source), "--tokenizer", str(source),
+                 "--output", str(fitted)]) == 0
+
+    spec_rt = MLXQwen3.load(fitted)
+    base_rt = MLXQwen3.load(fitted)
+    prompt_ids = tokenizer("word3 word4 word3 word4", add_special_tokens=True).input_ids
+    _, spec_ids, _, _ = _greedy_continuation(
+        spec_rt, tokenizer, prompt_ids, max_new_tokens=8, ignore_eos=True, spec_draft=8)
+    _, base_ids, _, _ = _greedy_continuation(
+        base_rt, tokenizer, prompt_ids, max_new_tokens=8, ignore_eos=True)
+    assert spec_ids == base_ids
+    stats = spec_rt.spec_stats
+    assert stats["rounds"] + stats["fallback"] >= 1
+    assert stats["accepted"] <= stats["proposed"]
+
+    # Rollback/dense-cache helpers on a real verify pass.
+    out = base_rt.prefill(mx.array([prompt_ids], dtype=mx.int32))
+    verify = base_rt(mx.array([[7, 8, 9]], dtype=mx.int32), cache=out.cache,
+                     capture_kv_states=True)
+    keep = out.cache.length + 2
+    rolled = _rollback_cache(verify, keep, 1)
+    assert rolled.attention_mask.shape[1] == keep
+    assert rolled.position_ids.shape[1] == keep
+    for kv in rolled.key_values:
+        if kv is not None and kv[0] is not None and kv[0].ndim == 4:
+            assert kv[0].shape[2] == keep and kv[1].shape[2] == keep
+    assert _dense_cache(rolled) is rolled
+
+    padded = base_rt._pad_cache(out.cache, 32)
+    assert padded.fixed_capacity is True
+    dense = _dense_cache(padded)
+    assert dense.fixed_capacity is False
+    assert dense.attention_mask.shape[1] == out.cache.length

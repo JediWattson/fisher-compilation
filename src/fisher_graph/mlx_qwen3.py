@@ -161,6 +161,7 @@ class MLXQwen3Output:
     hidden_states: Any
     captures: dict
     cache: MLXQwen3Cache
+    kv_states: Any = None
 
 
 class MLXQwen3:
@@ -516,7 +517,7 @@ class MLXQwen3:
     def __call__(self, input_ids, *, attention_mask=None, position_ids=None,
                  parameters=None, capture=False, perturbations=None,
                  muted_sites=None, muted_charts=None,
-                 return_logits=True, cache=None):
+                 return_logits=True, cache=None, capture_kv_states=False):
         mx = _core()
         p = self.parameters if parameters is None else parameters
         ids = input_ids if isinstance(input_ids, mx.array) else mx.array(input_ids)
@@ -559,6 +560,7 @@ class MLXQwen3:
             key_valid = mx.concatenate((cache.attention_mask, valid), axis=1) if cache else valid
             key_positions = mx.concatenate((cache.position_ids, positions), axis=1) if cache else positions
         captures, messages, new_kv = {}, {}, []
+        kv_states = {} if capture_kv_states else None
         perturbations = perturbations or {}
         muted_site_set = set(muted_sites or ())
         muted_chart_set = {(int(layer_idx), int(chart_idx)) for layer_idx, chart_idx in (muted_charts or ())}
@@ -644,6 +646,8 @@ class MLXQwen3:
         for i, layer in enumerate(self.layers):
             m = f"mlp.{i}"
             mc = layer["mlp"]
+            mlp_skip = None
+            x_pre_mlp = None
             if "deltanet" in layer:
                 d = f"deltanet.{i}"
                 dc = layer["deltanet"]
@@ -654,6 +658,8 @@ class MLXQwen3:
                 d_memb_cached = None
                 d_disp_cached = None
                 frozen_route = self._frozen_routes.get(i) if self._frozen_routes else None
+                per_tok_super = None
+                super_delta_val = None
                 if frozen_route is not None:
                     take_supernode = frozen_route
                 elif not take_supernode and d + ".energy_threshold" in p and not capture and not perturbations:
@@ -669,19 +675,30 @@ class MLXQwen3:
                         thr = float(p[d + ".energy_threshold"].item())
                         if fc is not None:
                             fc[ck_thr] = thr
-                    mean_fe = float(mx.mean(free_energy).item())
-                    take_supernode = mean_fe <= thr
-                    counts = self._routing_stats.setdefault(i, [0, 0])
+                    if capture_kv_states:
+                        # Spec-verify semantics: decide per position (as a t=1
+                        # decode would), then merge super/full outputs via where.
+                        per_tok_super = free_energy <= thr
+                        take_supernode = False
+                        counts = self._routing_stats.setdefault(i, [0, 0])
+                        n_super = int(mx.sum(per_tok_super).item())
+                        counts[0] += n_super
+                        counts[1] += int(b * t) - n_super
+                    else:
+                        mean_fe = float(mx.mean(free_energy).item())
+                        take_supernode = mean_fe <= thr
+                        counts = self._routing_stats.setdefault(i, [0, 0])
+                        if take_supernode:
+                            counts[0] += int(b * t)
+                            d_memb_cached = mx.softmax(neg_energy, axis=-1)
+                        else:
+                            counts[1] += int(b * t)
+                if take_supernode or per_tok_super is not None:
                     if take_supernode:
-                        counts[0] += int(b * t)
-                        d_memb_cached = mx.softmax(neg_energy, axis=-1)
-                    else:
-                        counts[1] += int(b * t)
-                if take_supernode:
-                    if cache and cache.key_values[i] is not None:
-                        new_kv.append(cache.key_values[i])
-                    else:
-                        new_kv.append(None)
+                        if cache and cache.key_values[i] is not None:
+                            new_kv.append(cache.key_values[i])
+                        else:
+                            new_kv.append(None)
                     z_parts = []
                     if d + ".transport_context_basis" in p and int(dc.get("transport_source_layer", -1)) in deltanet_contexts:
                         src_ctx = deltanet_contexts[int(dc["transport_source_layer"])]
@@ -714,12 +731,15 @@ class MLXQwen3:
                         d_local = mx.einsum("btcr,crg->btcg", d_aug, d_enc)
                         d_packet = d_memb[..., None] * d_local
                         raw = raw + mx.einsum("btcg,cgm->btm", d_packet, p[d + ".chart_mode_decoders"])
-                    raw = observe(d + ".output", raw)
-                    delta = observe(d + ".delta", fast_rms(raw, d + ".output_norm_weight", dc["output_norm"]))
-                    x = state + mask_valid(delta)
-                    if dc.get("coalesced_mlp", False):
-                        continue
-                else:
+                    if per_tok_super is not None:
+                        super_delta_val = fast_rms(raw, d + ".output_norm_weight", dc["output_norm"])
+                    else:
+                        raw = observe(d + ".output", raw)
+                        delta = observe(d + ".delta", fast_rms(raw, d + ".output_norm_weight", dc["output_norm"]))
+                        x = state + mask_valid(delta)
+                        if dc.get("coalesced_mlp", False):
+                            continue
+                if not take_supernode:
                     coords = n_masked @ p[d + ".input_basis"] if d + ".input_basis" in p else n_masked
                     coords = mask_valid(coords)
                     if has_transports:
@@ -809,7 +829,7 @@ class MLXQwen3:
                         rec_state = mx.zeros((b, vh, vd, carrier_dim), dtype=mx.float32)
                     else:
                         rec_state = rec_state.astype(mx.float32)
-                    if gdn_kernel is not None and carrier_dim >= 32 and carrier_dim % 32 == 0:
+                    if gdn_kernel is not None and not capture_kv_states and carrier_dim >= 32 and carrier_dim % 32 == 0:
                         y_kern, rec_state = gdn_kernel(
                             inputs=[q_rec.astype(qkv.dtype), k_rec.astype(qkv.dtype), v, g_decay, beta.astype(qkv.dtype), rec_state, t],
                             template=[
@@ -832,8 +852,10 @@ class MLXQwen3:
                             q_rec = mx.repeat(q_rec, vh // kh, axis=2)
                             k_rec = mx.repeat(k_rec, vh // kh, axis=2)
                         v_f = v.astype(mx.float32)
+                        rec_snaps = [] if capture_kv_states else None
                         ys = []
                         for step in range(t):
+                            prev_rec = rec_state
                             q_t = q_rec[:, step]
                             k_t = k_rec[:, step]
                             v_t = v_f[:, step]
@@ -843,9 +865,25 @@ class MLXQwen3:
                             kv_mem = mx.sum(rec_state * k_t[:, :, None, :], axis=-1)
                             delta_v = (v_t - kv_mem) * beta_t
                             rec_state = rec_state + delta_v[:, :, :, None] * k_t[:, :, None, :]
+                            if per_tok_super is not None:
+                                rec_state = mx.where(
+                                    per_tok_super[:, step, None, None, None],
+                                    prev_rec, rec_state)
+                            if rec_snaps is not None:
+                                rec_snaps.append(rec_state)
                             y_t = mx.sum(rec_state * q_t[:, :, None, :], axis=-1)
                             ys.append(y_t)
                         rec_out = observe(d + ".recurrent_out", mx.stack(ys, axis=1).astype(qkv.dtype).reshape(b, t, v_total)).reshape(b, t, vh, vd)
+                    if kv_states is not None:
+                        conv_snaps = []
+                        prev_conv = conv_in[:, : kernel_size - 1] if kernel_size > 1 else conv_state
+                        for s in range(t):
+                            win = conv_in[:, s + 1 : s + kernel_size] if kernel_size > 1 else conv_state
+                            if per_tok_super is not None:
+                                win = mx.where(per_tok_super[:, s, None, None], prev_conv, win)
+                            conv_snaps.append(win)
+                            prev_conv = win
+                        kv_states[i] = (conv_snaps, rec_snaps)
                     new_kv.append((new_conv_state, rec_state))
                     normed_out = fast_rms(rec_out, d + ".norm_weight", dc["norm"])
                     z_f = z.astype(mx.float32)
@@ -894,8 +932,14 @@ class MLXQwen3:
                         d_packet = d_memb[..., None] * (d_local + d_inc)
                         raw = raw + mx.einsum("btcg,cgm->btm", d_packet, p[d + ".chart_mode_decoders"])
                     raw = observe(d + ".output", raw)
-                    delta = observe(d + ".delta", fast_rms(raw, d + ".output_norm_weight", dc["output_norm"]))
+                    delta = fast_rms(raw, d + ".output_norm_weight", dc["output_norm"])
+                    if per_tok_super is not None:
+                        delta = mx.where(per_tok_super[..., None], super_delta_val, delta)
+                    delta = observe(d + ".delta", delta)
                     x = state + mask_valid(delta)
+                    if per_tok_super is not None and dc.get("coalesced_mlp", False):
+                        mlp_skip = per_tok_super
+                        x_pre_mlp = x
                     if has_transports:
                         messages[d] = mask_valid(outcoords)[..., None, :]
             else:
@@ -1067,6 +1111,8 @@ class MLXQwen3:
             raw = observe(m + ".output", raw)
             delta = observe(m + ".delta", fast_rms(raw, m + ".output_norm_weight", mc["output_norm"]))
             x = state + mask_valid(delta)
+            if mlp_skip is not None:
+                x = mx.where(mlp_skip[..., None], x_pre_mlp, x)
             if has_transports:
                 if packet is None:
                     packet = mx.zeros((b, t, mc.get("emitted_chart_count", 1), mc.get("emitted_generator_rank", n.shape[-1])), dtype=n.dtype)
@@ -1088,7 +1134,9 @@ class MLXQwen3:
             raise ValueError(f"Unknown perturbation sites: {sorted(set(perturbations) - seen)}")
         if capture_sites and capture_sites - set(captures):
             raise ValueError(f"Unknown capture sites: {sorted(capture_sites - set(captures))}")
-        return MLXQwen3Output(logits, x, captures, MLXQwen3Cache(tuple(new_kv), key_valid, key_positions, all_valid))
+        return MLXQwen3Output(logits, x, captures,
+                              MLXQwen3Cache(tuple(new_kv), key_valid, key_positions, all_valid),
+                              kv_states)
 
     def prefill(self, input_ids, **kwargs):
         return self(input_ids, **kwargs)

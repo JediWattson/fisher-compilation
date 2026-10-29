@@ -280,7 +280,6 @@ def _fit(args):
 
 
 def _generate(args):
-    import mlx.core as mx
     from .mlx_qwen3 import MLXQwen3
 
     runtime = MLXQwen3.load(_local_directory(args.artifact))
@@ -295,18 +294,12 @@ def _generate(args):
     lexical = next(runtime.parameters[name] for name in ("lexical.weight", "lexical.codebook") if name in runtime.parameters)
     if any(token < 0 or token >= lexical.shape[0] for token in ids):
         raise ValueError("Prompt token IDs are outside the runtime vocabulary; use the matching local tokenizer")
-    start = time.perf_counter()
-    output = runtime.prefill(mx.array([ids], dtype=mx.int32))
-    generated = []
-    for index in range(args.max_new_tokens):
-        token = int(mx.argmax(output.logits[0, -1]).item())
-        generated.append(token)
-        if not args.ignore_eos and token == tokenizer.eos_token_id:
-            break
-        if index + 1 < args.max_new_tokens:
-            output = runtime.decode(mx.array([[token]], dtype=mx.int32), output.cache)
-    elapsed = time.perf_counter() - start
-    text = tokenizer.decode(generated, skip_special_tokens=True)
+    text, generated, _top5, elapsed = _greedy_continuation(
+        runtime, tokenizer, ids,
+        max_new_tokens=args.max_new_tokens,
+        ignore_eos=args.ignore_eos,
+        spec_draft=getattr(args, "draft", 0) or 0,
+    )
     print(text)
     if args.report:
         report_path = Path(args.report).expanduser()
@@ -316,6 +309,7 @@ def _generate(args):
             "tokenizer_path": str(_local_directory(args.tokenizer)), "prompt_tokens": len(ids),
             "generated_token_ids": generated, "completion": text, "elapsed_seconds": elapsed,
             "decoding": "greedy", "timing_scope": "single run including prefill; not a benchmark",
+            **({"spec_stats": dict(runtime.spec_stats)} if getattr(runtime, "spec_stats", None) else {}),
         }, indent=2, allow_nan=False) + "\n")
 
 
@@ -818,10 +812,57 @@ def _sample_next_token(logits_np, context_ids, *, temperature, top_p, repetition
     return int(np.random.choice(len(probs), p=probs))
 
 
+def _ngram_draft(context, k):
+    """Prompt-lookup draft: the continuation of the last matching n-gram."""
+    for n in range(min(8, len(context) - 1), 1, -1):
+        tail = context[-n:]
+        for i in range(len(context) - n - 1, -1, -1):
+            if context[i:i + n] == tail:
+                return list(context[i + n:i + n + k])
+    return []
+
+
+def _dense_cache(cache):
+    """Slice a fixed-capacity cache back down to its valid length (eager verify
+    needs growing concat semantics; the fixed path only handles t=1 writes)."""
+    import mlx.core as mx
+    if not getattr(cache, "fixed_capacity", False):
+        return cache
+    keep = int(mx.sum(cache.attention_mask[0]).item())
+    new_kv = []
+    for kv in cache.key_values:
+        if kv is None:
+            new_kv.append(None)
+        elif kv[0] is not None and kv[0].ndim == 4:
+            new_kv.append((kv[0][:, :, :keep], kv[1][:, :, :keep]))
+        else:
+            new_kv.append(kv)
+    return type(cache)(tuple(new_kv), cache.attention_mask[:, :keep],
+                       cache.position_ids[:, :keep], cache.all_valid)
+
+
+def _rollback_cache(out, keep, snap_idx):
+    """Truncate an eager verify cache to `keep` positions; DeltaNet state at snap_idx."""
+    kv_states = out.kv_states or {}
+    new_kv = []
+    for i, kv in enumerate(out.cache.key_values):
+        if kv is None:
+            new_kv.append(None)
+        elif kv[0] is not None and kv[0].ndim == 4:
+            new_kv.append((kv[0][:, :, :keep], kv[1][:, :, :keep]))
+        elif kv_states.get(i) is not None:
+            conv_snaps, rec_snaps = kv_states[i]
+            new_kv.append((conv_snaps[snap_idx], rec_snaps[snap_idx]))
+        else:
+            new_kv.append(kv)
+    return type(out.cache)(tuple(new_kv), out.cache.attention_mask[:, :keep],
+                           out.cache.position_ids[:, :keep], out.cache.all_valid)
+
+
 def _greedy_continuation(runtime, tokenizer, ids, *, max_new_tokens, ignore_eos=False,
                          muted_sites=(), muted_charts=(),
                          temperature=0.0, top_p=1.0, repetition_penalty=1.0, emit=None,
-                         return_timing_breakdown=False):
+                         return_timing_breakdown=False, spec_draft=0):
     import mlx.core as mx
     import numpy as np
 
@@ -858,27 +899,89 @@ def _greedy_continuation(runtime, tokenizer, ids, *, max_new_tokens, ignore_eos=
         next_tok = mx.argmax(output.logits[:, -1:], axis=-1)
         mx.async_eval(next_tok)
         cache = output.cache
-        for step in range(max_new_tokens):
-            if step + 1 < max_new_tokens:
-                next_out = runtime.decode(
-                    next_tok,
-                    cache,
-                    muted_sites=muted_sites,
-                    muted_charts=muted_charts,
+        if spec_draft and spec_draft > 0:
+            spec_stats = {"rounds": 0, "proposed": 0, "accepted": 0, "fallback": 0}
+            runtime.spec_stats = spec_stats
+            if hasattr(runtime, "_freeze_routes") and not getattr(runtime, "_frozen_routes", None):
+                # Pin the same route decisions the compiled decode would use so
+                # verify rounds and fallback decodes share identical semantics.
+                runtime._freeze_routes()
+            while len(generated) < max_new_tokens:
+                pending = int(next_tok.item())
+                draft = _ngram_draft(list(ids) + generated + [pending], spec_draft)
+                if not draft:
+                    spec_stats["fallback"] += 1
+                    next_out = runtime.decode(
+                        next_tok, cache,
+                        muted_sites=muted_sites, muted_charts=muted_charts,
+                    )
+                    next_tok = mx.argmax(next_out.logits[:, -1:], axis=-1)
+                    mx.async_eval(next_tok, next_out.cache.key_values)
+                    generated.append(pending)
+                    cache = next_out.cache
+                    if emit is not None:
+                        text_now = tokenizer.decode(generated, skip_special_tokens=True)
+                        if len(text_now) > len(emitted):
+                            emit(text_now[len(emitted):])
+                        emitted = text_now
+                    if not ignore_eos and pending == tokenizer.eos_token_id:
+                        break
+                    continue
+                candidates = [pending] + draft
+                vcache = _dense_cache(cache)
+                base_len = vcache.length
+                verify = runtime(
+                    mx.array([candidates], dtype=mx.int32), cache=vcache,
+                    muted_sites=muted_sites, muted_charts=muted_charts,
+                    capture_kv_states=True,
                 )
-                cand_tok = mx.argmax(next_out.logits[:, -1:], axis=-1)
-                mx.async_eval(cand_tok, next_out.cache.key_values)
-            token = int(next_tok.item())
-            generated.append(token)
-            if emit is not None:
-                text_now = tokenizer.decode(generated, skip_special_tokens=True)
-                if len(text_now) > len(emitted):
-                    emit(text_now[len(emitted):])
-                emitted = text_now
-            if not ignore_eos and token == tokenizer.eos_token_id:
-                break
-            if step + 1 < max_new_tokens:
-                next_tok, cache = cand_tok, next_out.cache
+                preds = np.asarray(mx.argmax(verify.logits[0], axis=-1))
+                accepted = 0
+                while (accepted < len(draft)
+                       and int(preds[accepted]) == candidates[accepted + 1]):
+                    accepted += 1
+                spec_stats["rounds"] += 1
+                spec_stats["proposed"] += len(draft)
+                spec_stats["accepted"] += accepted
+                committed = candidates[:accepted + 1]
+                cache = _rollback_cache(verify, base_len + accepted + 1, accepted)
+                mx.async_eval(cache.key_values)
+                done = False
+                for tok in committed:
+                    generated.append(tok)
+                    if emit is not None:
+                        text_now = tokenizer.decode(generated, skip_special_tokens=True)
+                        if len(text_now) > len(emitted):
+                            emit(text_now[len(emitted):])
+                        emitted = text_now
+                    if not ignore_eos and tok == tokenizer.eos_token_id:
+                        done = True
+                        break
+                if done:
+                    break
+                next_tok = mx.array([[int(preds[accepted])]], dtype=mx.int32)
+        else:
+            for step in range(max_new_tokens):
+                if step + 1 < max_new_tokens:
+                    next_out = runtime.decode(
+                        next_tok,
+                        cache,
+                        muted_sites=muted_sites,
+                        muted_charts=muted_charts,
+                    )
+                    cand_tok = mx.argmax(next_out.logits[:, -1:], axis=-1)
+                    mx.async_eval(cand_tok, next_out.cache.key_values)
+                token = int(next_tok.item())
+                generated.append(token)
+                if emit is not None:
+                    text_now = tokenizer.decode(generated, skip_special_tokens=True)
+                    if len(text_now) > len(emitted):
+                        emit(text_now[len(emitted):])
+                    emitted = text_now
+                if not ignore_eos and token == tokenizer.eos_token_id:
+                    break
+                if step + 1 < max_new_tokens:
+                    next_tok, cache = cand_tok, next_out.cache
     else:
         for step in range(max_new_tokens):
             logits_np = np.asarray(output.logits[0, -1].astype(mx.float32))
@@ -902,6 +1005,7 @@ def _greedy_continuation(runtime, tokenizer, ids, *, max_new_tokens, ignore_eos=
                     muted_sites=muted_sites,
                     muted_charts=muted_charts,
                 )
+    generated = generated[:max_new_tokens]
     decode_elapsed = time.perf_counter() - decode_start
     elapsed = prefill_elapsed + decode_elapsed
     text = tokenizer.decode(generated, skip_special_tokens=True)
@@ -1343,6 +1447,7 @@ def _interactive(args):
             repetition_penalty=rep_penalty,
             emit=stream.feed if stream is not None else None,
             return_timing_breakdown=True,
+            spec_draft=getattr(args, "draft", 0) or 0,
         )
         _finish_turn(
             "model", plain_tag="compiled", text=text, gen_ids=gen_ids, top5=top5,
@@ -1423,6 +1528,7 @@ def _interactive(args):
             repetition_penalty=rep_penalty,
             emit=stream.feed if stream is not None else None,
             return_timing_breakdown=True,
+            spec_draft=getattr(args, "draft", 0) or 0,
         )
         chat_history.append({"role": "assistant", "content": text_resp})
         chat_ctx_tokens = len(ids) + len(gen_ids)
@@ -1711,6 +1817,7 @@ def build_parser():
     generate.add_argument("--max-prompt-tokens", type=_positive_int, default=512)
     generate.add_argument("--max-new-tokens", type=_positive_int, default=32)
     generate.add_argument("--ignore-eos", action="store_true")
+    generate.add_argument("--draft", type=int, default=0, help="Speculative decode: n-gram draft length (0 = off)")
     generate.add_argument("--report", help="Optional JSON completion/timing report path")
     generate.set_defaults(run=_generate)
     xray = commands.add_parser("xray", help="Inspect chart routing and counterfactual event ablation pushes")
@@ -1749,6 +1856,7 @@ def build_parser():
     interactive.add_argument("--mute-mlp-layer", type=int, action="append", default=[])
     interactive.add_argument("--mute-deltanet-layer", type=int, action="append", default=[])
     interactive.add_argument("--mute-chart", action="append", default=[], help="Format LAYER:CHART (e.g. 13:2)")
+    interactive.add_argument("--draft", type=int, default=0, help="Speculative decode: n-gram draft length (0 = off)")
     interactive.set_defaults(run=_interactive)
     chat = commands.add_parser(
         "chat",
@@ -1774,6 +1882,7 @@ def build_parser():
     chat.add_argument("--mute-mlp-layer", type=int, action="append", default=[])
     chat.add_argument("--mute-deltanet-layer", type=int, action="append", default=[])
     chat.add_argument("--mute-chart", action="append", default=[], help="Format LAYER:CHART (e.g. 13:2)")
+    chat.add_argument("--draft", type=int, default=0, help="Speculative decode: n-gram draft length (0 = off)")
     chat.set_defaults(run=_chat)
     viz = commands.add_parser(
         "viz",
