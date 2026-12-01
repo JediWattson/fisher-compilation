@@ -566,11 +566,12 @@ def _xray(args):
         )
         thr = float(runtime.parameters[f"deltanet.{i}.energy_threshold"].astype(mx.float32).item())
         mean_fe = float(np.mean(free_energy))
+        inside_cnt = int(np.sum(free_energy <= thr))
         energy_gating[str(i)] = {
             "threshold": thr,
             "mean_free_energy": mean_fe,
-            "take_supernode": mean_fe <= thr,
-            "inside_count": int(np.sum(free_energy <= thr)),
+            "take_supernode": bool(2 * inside_cnt >= len(free_energy)),
+            "inside_count": inside_cnt,
             "free_energy": [float(v) for v in free_energy],
         }
 
@@ -802,7 +803,15 @@ def _sampling_probs(logits_np, context_ids, *, temperature, top_p, repetition_pe
     probs = np.exp(logits)
     probs /= probs.sum()
     if top_p < 1.0:
-        order = np.argsort(probs)[::-1]
+        k_try = min(1024, len(probs))
+        if k_try < len(probs):
+            part = np.argpartition(-probs, k_try - 1)[:k_try]
+            if probs[part].sum() >= top_p:
+                order = part[np.argsort(-probs[part])]
+            else:
+                order = np.argsort(probs)[::-1]
+        else:
+            order = np.argsort(probs)[::-1]
         cum = np.cumsum(probs[order])
         cutoff = int(np.searchsorted(cum, top_p, side="left")) + 1
         keep = order[: max(cutoff, 1)]
@@ -820,6 +829,29 @@ def _sample_next_token(logits_np, context_ids, *, temperature, top_p, repetition
         temperature=temperature, top_p=top_p, repetition_penalty=repetition_penalty,
     )
     return int(np.random.choice(len(probs), p=probs))
+
+
+def _gpu_sample_token(logits_btv, seen_mask, *, temperature, top_p, repetition_penalty):
+    """Exact on-GPU temperature + repetition-penalty + top-p categorical sample -> (1, 1) int32."""
+    import mlx.core as mx
+    import numpy as np
+
+    key = mx.random.key(int(np.random.randint(0, 2**31 - 1)))
+    lg = logits_btv[0, -1].astype(mx.float32)
+    if repetition_penalty != 1.0 and seen_mask is not None:
+        lg = mx.where(seen_mask, mx.where(lg > 0.0, lg / repetition_penalty, lg * repetition_penalty), lg)
+    lg = lg * (1.0 / max(float(temperature), 1e-6))
+    if top_p < 1.0:
+        idx = mx.argsort(-lg)
+        sorted_lg = lg[idx]
+        probs = mx.softmax(sorted_lg, axis=-1)
+        cum = mx.cumsum(probs, axis=-1)
+        keep = (cum - probs) < top_p
+        masked_lg = mx.where(keep, sorted_lg, -float("inf"))
+        tok = idx[mx.random.categorical(masked_lg, key=key)]
+    else:
+        tok = mx.random.categorical(lg, key=key)
+    return tok.reshape(1, 1).astype(mx.int32)
 
 
 def _ngram_draft(context, k):
@@ -913,7 +945,9 @@ def _greedy_continuation(runtime, tokenizer, ids, *, max_new_tokens, ignore_eos=
     prefill_elapsed = time.perf_counter() - start
     logits_np = np.asarray(first_logits)
     probs_np = np.asarray(first_probs)
-    top5_idx = np.argsort(logits_np)[::-1][:5]
+    k5 = min(5, len(logits_np))
+    part5 = np.argpartition(-logits_np, k5 - 1)[:k5]
+    top5_idx = part5[np.argsort(-logits_np[part5])]
     top5 = [
         (tokenizer.decode([int(i)]), float(probs_np[i]) * 100.0, float(logits_np[i]))
         for i in top5_idx
@@ -934,6 +968,13 @@ def _greedy_continuation(runtime, tokenizer, ids, *, max_new_tokens, ignore_eos=
         return (not ignore_eos and tok == tokenizer.eos_token_id) or len(generated) >= max_new_tokens
 
     sampling = bool(temperature and temperature > 0.0)
+    seen_mask = None
+    if sampling and repetition_penalty != 1.0:
+        seen_mask = mx.zeros((output.logits.shape[-1],), dtype=mx.bool_)
+        if len(ids) > 0:
+            seen_mask = mx.put_along_axis(
+                seen_mask, mx.array(ids, dtype=mx.int32), mx.ones((len(ids),), dtype=mx.bool_), axis=0
+            )
     if spec_draft and spec_draft > 0:
         spec_stats = {"rounds": 0, "proposed": 0, "accepted": 0, "fallback": 0}
         runtime.spec_stats = spec_stats
@@ -942,18 +983,17 @@ def _greedy_continuation(runtime, tokenizer, ids, *, max_new_tokens, ignore_eos=
             # verify rounds and fallback decodes share identical semantics.
             runtime._freeze_routes()
         cache = output.cache
-        if sampling:
-            pending_tok = _sample_next_token(
-                logits_np, ids,
+        next_tok = (
+            _gpu_sample_token(
+                output.logits[:, -1:], seen_mask,
                 temperature=temperature, top_p=top_p, repetition_penalty=repetition_penalty,
             )
-            next_tok = None
-        else:
-            next_tok = mx.argmax(output.logits[:, -1:], axis=-1)
-            mx.async_eval(next_tok)
-            pending_tok = None
+            if sampling
+            else mx.argmax(output.logits[:, -1:], axis=-1)
+        )
+        mx.async_eval(next_tok)
         while len(generated) < max_new_tokens:
-            pending = pending_tok if sampling else int(next_tok.item())
+            pending = int(next_tok.item())
             if (not ignore_eos and pending == tokenizer.eos_token_id) or len(generated) + 1 >= max_new_tokens:
                 commit_token(pending)
                 break
@@ -961,22 +1001,22 @@ def _greedy_continuation(runtime, tokenizer, ids, *, max_new_tokens, ignore_eos=
             draft = _ngram_draft(list(ids) + generated + [pending], k)
             if not draft:
                 spec_stats["fallback"] += 1
-                tok_arr = mx.array([[pending]], dtype=mx.int32) if sampling else next_tok
+                if seen_mask is not None:
+                    seen_mask = mx.put_along_axis(seen_mask, next_tok.reshape(-1), mx.array([True]), axis=0)
                 next_out = runtime.decode(
-                    tok_arr, cache,
+                    next_tok, cache,
                     muted_sites=muted_sites, muted_charts=muted_charts,
                 )
-                if sampling:
-                    commit_token(pending)
-                    step_logits = np.asarray(next_out.logits[0, -1].astype(mx.float32))
-                    pending_tok = _sample_next_token(
-                        step_logits, list(ids) + generated,
+                next_tok = (
+                    _gpu_sample_token(
+                        next_out.logits[:, -1:], seen_mask,
                         temperature=temperature, top_p=top_p, repetition_penalty=repetition_penalty,
                     )
-                else:
-                    next_tok = mx.argmax(next_out.logits[:, -1:], axis=-1)
-                    mx.async_eval(next_tok, next_out.cache.key_values)
-                    commit_token(pending)
+                    if sampling
+                    else mx.argmax(next_out.logits[:, -1:], axis=-1)
+                )
+                mx.async_eval(next_tok, next_out.cache.key_values)
+                commit_token(pending)
                 cache = next_out.cache
                 continue
             candidates = [pending] + draft
@@ -1036,54 +1076,58 @@ def _greedy_continuation(runtime, tokenizer, ids, *, max_new_tokens, ignore_eos=
             for i, route in (getattr(runtime, "_frozen_routes", None) or {}).items():
                 runtime._routing_stats.setdefault(i, [0, 0])[0 if route else 1] += accepted + 1
             done = False
-            for tok in candidates[:accepted + 1]:
+            committed_slice = candidates[:accepted + 1]
+            for tok in committed_slice:
                 if commit_token(tok):
                     done = True
                     break
             if done:
                 break
+            if seen_mask is not None and committed_slice:
+                seen_mask = mx.put_along_axis(
+                    seen_mask,
+                    mx.array(committed_slice, dtype=mx.int32),
+                    mx.ones((len(committed_slice),), dtype=mx.bool_),
+                    axis=0,
+                )
             cache = _rollback_cache(verify, base_len + accepted + 1, accepted)
+            next_tok = mx.array([[bonus_tok]], dtype=mx.int32)
             mx.async_eval(cache.key_values)
-            if sampling:
-                pending_tok = bonus_tok
-            else:
-                next_tok = mx.array([[bonus_tok]], dtype=mx.int32)
-    elif not sampling:
-        next_tok = mx.argmax(output.logits[:, -1:], axis=-1)
+    else:
+        next_tok = (
+            _gpu_sample_token(
+                output.logits[:, -1:], seen_mask,
+                temperature=temperature, top_p=top_p, repetition_penalty=repetition_penalty,
+            )
+            if sampling
+            else mx.argmax(output.logits[:, -1:], axis=-1)
+        )
         mx.async_eval(next_tok)
         cache = output.cache
         for step in range(max_new_tokens):
             if step + 1 < max_new_tokens:
+                if seen_mask is not None:
+                    seen_mask = mx.put_along_axis(seen_mask, next_tok.reshape(-1), mx.array([True]), axis=0)
                 next_out = runtime.decode(
                     next_tok,
                     cache,
                     muted_sites=muted_sites,
                     muted_charts=muted_charts,
                 )
-                cand_tok = mx.argmax(next_out.logits[:, -1:], axis=-1)
+                cand_tok = (
+                    _gpu_sample_token(
+                        next_out.logits[:, -1:], seen_mask,
+                        temperature=temperature, top_p=top_p, repetition_penalty=repetition_penalty,
+                    )
+                    if sampling
+                    else mx.argmax(next_out.logits[:, -1:], axis=-1)
+                )
                 mx.async_eval(cand_tok, next_out.cache.key_values)
             token = int(next_tok.item())
             if commit_token(token):
                 break
             if step + 1 < max_new_tokens:
                 next_tok, cache = cand_tok, next_out.cache
-    else:
-        for step in range(max_new_tokens):
-            step_logits = logits_np if step == 0 else np.asarray(output.logits[0, -1].astype(mx.float32))
-            token = _sample_next_token(
-                step_logits, list(ids) + generated,
-                temperature=temperature, top_p=top_p,
-                repetition_penalty=repetition_penalty,
-            )
-            if commit_token(token):
-                break
-            if step + 1 < max_new_tokens:
-                output = runtime.decode(
-                    mx.array([[token]], dtype=mx.int32),
-                    output.cache,
-                    muted_sites=muted_sites,
-                    muted_charts=muted_charts,
-                )
     generated = generated[:max_new_tokens]
     decode_elapsed = time.perf_counter() - decode_start
     elapsed = prefill_elapsed + decode_elapsed
@@ -1170,6 +1214,7 @@ def _mac_stats(runtime, context_len):
 
 def _default_chat_artifact():
     for candidate in (
+        ".local-runs/qwen3_5-9b-carrier-compile/energy_gated_9b_v2",
         ".local-runs/qwen3_5-9b-carrier-compile/energy_gated_9b",
         ".local-runs/qwen3_5-9b-carrier-compile/waterfill_carrier_50pct",
         ".local-runs/qwen3-ewc-refine/joint_waterfill_286mib",

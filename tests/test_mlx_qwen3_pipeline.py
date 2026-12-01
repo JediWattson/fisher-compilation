@@ -463,15 +463,16 @@ def test_deltanet_speculative_decode_parity_bounds_and_sampling(monkeypatch):
 
     # 3. Sampling mode (temperature > 0) must actually execute speculative verify rounds.
     np.random.seed(1234)
-    # Prompt containing repeated bigrams around the model's greedy continuation guarantees n-gram hits.
-    samp_prompt = prompt_ids + base_ids[:4] + base_ids[:4]
+    # Include [anchor, v, anchor] for all vocab ids so [samp_prompt[-1], pending] always matches a 2-gram.
+    anchor = prompt_ids[-1]
+    samp_prompt = [x for v in range(3, 32) for x in (anchor, v)] + [anchor]
     emitted_samp = []
     text_samp, samp_ids, _, _ = _greedy_continuation(
-        spec_rt, tokenizer, samp_prompt, max_new_tokens=12, ignore_eos=True,
-        temperature=0.25, top_p=0.9, repetition_penalty=1.0,
+        spec_rt, tokenizer, samp_prompt, max_new_tokens=10, ignore_eos=True,
+        temperature=0.7, top_p=0.9, repetition_penalty=1.15,
         spec_draft=4, emit=emitted_samp.append,
     )
-    assert len(samp_ids) == 12
+    assert len(samp_ids) == 10
     assert "".join(emitted_samp) == text_samp
     assert spec_rt.spec_stats is not None
     assert spec_rt.spec_stats["rounds"] >= 1
@@ -522,3 +523,40 @@ def test_deltanet_speculative_decode_parity_bounds_and_sampling(monkeypatch):
         np.testing.assert_allclose(
             np.asarray(cont_v.logits), np.asarray(cont_r.logits), rtol=2e-4, atol=2e-4
         )
+
+
+def test_gpu_sampling_pipeline_top_p_rep_penalty_and_seed_determinism(monkeypatch):
+    monkeypatch.setenv("MLX_ENABLE_TF32", "0")
+    from fisher_graph.mlx_executor import mlx_metal_is_usable
+    if not mlx_metal_is_usable():
+        pytest.skip("MLX/Metal is unavailable")
+    import mlx.core as mx
+    import numpy as np
+    from fisher_graph.mlx_qwen3_pipeline import _gpu_sample_token, _greedy_continuation
+
+    # 1. Exact top-p support cutoff + repetition penalty on GPU.
+    logits = mx.array([[[-10.0, 4.0, 3.8, -10.0, 0.5]]], dtype=mx.float32)
+    seen = mx.array([False, True, False, False, False], dtype=mx.bool_)
+    np.random.seed(77)
+    draws = [
+        int(_gpu_sample_token(logits, seen, temperature=1.0, top_p=0.65, repetition_penalty=4.0).item())
+        for _ in range(32)
+    ]
+    # Token 1 (logit 4.0 -> 1.0 after rep_pen=4.0) is pushed well below token 2 (logit 3.8, prob ~0.92 > top_p=0.65).
+    assert set(draws) == {2}
+
+    # 2. Seed determinism + pipelined sampling generation.
+    rt, tokenizer = _tiny_qwen3_5_hybrid(seed=823, key_head_dim=32)
+    prompt_ids = tokenizer("word3 word4 word5", add_special_tokens=True).input_ids
+    np.random.seed(909)
+    _, ids_a, _, _ = _greedy_continuation(
+        rt, tokenizer, prompt_ids, max_new_tokens=8, ignore_eos=True,
+        temperature=0.7, top_p=0.9, repetition_penalty=1.15,
+    )
+    np.random.seed(909)
+    _, ids_b, _, _ = _greedy_continuation(
+        rt, tokenizer, prompt_ids, max_new_tokens=8, ignore_eos=True,
+        temperature=0.7, top_p=0.9, repetition_penalty=1.15,
+    )
+    assert ids_a == ids_b
+    assert len(ids_a) == 8
