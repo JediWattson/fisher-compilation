@@ -154,21 +154,40 @@ def capture_empirical_token_fisher(
     """Exact observed-next-token score VJPs, bounded by ``max_tokens``.
 
     Each supervised next-token NLL is differentiated separately, avoiding the
-    cross-token terms produced by squaring a summed-loss gradient. For each
-    site we pool squared gradients over valid boundary positions, then average
-    over objectives. Cross-position Fisher blocks are intentionally omitted.
-    This is empirical data Fisher, not an expectation over model samples.
+    cross-token terms produced by squaring a summed-loss gradient. When total
+    supervised positions exceed ``max_tokens``, targets are deterministically
+    stratified across all batches and sequence positions rather than taking
+    only a prefix of the first sequence. For each site we pool squared
+    gradients over valid boundary positions, then average over objectives.
+    Cross-position Fisher blocks are intentionally omitted.
     """
     mx = _mx()
     _rank(max_tokens, 2**31 - 1, "max_tokens")
     names = tuple(sites)
     if not names or len(set(names)) != len(names):
         raise ValueError("Fisher capture requires unique site names")
+    prepared = []
+    all_targets: list[tuple[int, int, int, int]] = []
+    for b_idx, raw in enumerate(batches):
+        batch = _batch(raw)
+        prepared.append(batch)
+        for b, t, target in _next_token_targets(runtime, raw, batch):
+            all_targets.append((b_idx, b, t, target))
+    if not all_targets:
+        raise ValueError("Fisher capture requires at least one supervised next token")
+    if len(all_targets) > max_tokens:
+        sel_idx = np.linspace(0, len(all_targets) - 1, max_tokens, dtype=int)
+        selected_targets = [all_targets[int(i)] for i in sel_idx]
+    else:
+        selected_targets = all_targets
+    by_batch: dict[int, list[tuple[int, int, int]]] = {}
+    for b_idx, b, t, target in selected_targets:
+        by_batch.setdefault(b_idx, []).append((b, t, target))
     diagonal: dict[str, Any] = {}
     matrices: dict[str, Any] = {}
     count = 0
-    for raw in batches:
-        batch = _batch(raw)
+    for b_idx, batch_targets in by_batch.items():
+        batch = prepared[b_idx]
         captured = runtime(**batch, capture=names, return_logits=False).captures
         if any(name not in captured for name in names):
             raise ValueError("requested Fisher site was not captured")
@@ -178,7 +197,7 @@ def capture_empirical_token_fisher(
             if full_matrix:
                 width = captured[name].shape[-1]
                 matrices.setdefault(name, mx.zeros((width, width), dtype=mx.float32))
-        for b, t, target in _next_token_targets(runtime, raw, batch):
+        for b, t, target in batch_targets:
 
             def token_nll(delta):
                 logits = runtime(**batch, perturbations=delta).logits[b, t].astype(mx.float32)
@@ -193,12 +212,6 @@ def capture_empirical_token_fisher(
             count += 1
             mx.eval(diagonal, matrices)
             mx.clear_cache()
-            if count >= max_tokens:
-                break
-        if count >= max_tokens:
-            break
-    if not count:
-        raise ValueError("Fisher capture requires at least one supervised next token")
     result = {
         "diagonal": {name: value / count for name, value in diagonal.items()},
         "matrices": {name: value / count for name, value in matrices.items()},
@@ -209,6 +222,85 @@ def capture_empirical_token_fisher(
         "mlx_enable_tf32": os.environ.get("MLX_ENABLE_TF32", "backend_default"),
     }
     mx.eval(result["diagonal"], result["matrices"])
+    return result
+
+
+def capture_hutchinson_model_fisher(
+    runtime: Any,
+    batches: Sequence[Mapping[str, Any]],
+    sites: Sequence[str],
+    *,
+    num_probes: int = 8,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Unbiased full-batch next-token model Fisher via Rademacher + Gumbel-categorical probes.
+
+    For each probe k = 1..K, draws y_{b,t} ~ p_theta(. | x_{b,<=t}) and independent
+    Rademacher signs eps_{b,t} in {-1, +1} across all valid positions simultaneously,
+    differentiating sum_{b,t} eps_{b,t} log p_theta(y_{b,t} | x_{b,<=t}). Because
+    E[eps_{b,t} eps_{b',t'}] = delta_{bb'} delta_{tt'}, cross-position products vanish
+    in expectation while covering every token in ``batches`` in K backward passes.
+    """
+    mx = _mx()
+    _rank(num_probes, 10_000, "num_probes")
+    names = tuple(sites)
+    if not names or len(set(names)) != len(names) or not batches:
+        raise ValueError("Fisher capture requires batches and unique site names")
+    diagonal: dict[str, Any] = {}
+    total_valid = 0
+    probe_counter = 0
+    for raw in batches:
+        batch = _batch(raw)
+        mask = batch["attention_mask"]
+        n_valid = int(mx.sum(mask).item())
+        if n_valid == 0:
+            continue
+        base_out = runtime(**batch, capture=names, return_logits=True)
+        captured = base_out.captures
+        if any(name not in captured for name in names):
+            raise ValueError("requested Fisher site was not captured")
+        base_logits = mx.stop_gradient(base_out.logits.astype(mx.float32))
+        mx.eval(base_logits)
+        perturbations = {name: mx.zeros_like(captured[name]) for name in names}
+        for name in names:
+            diagonal.setdefault(name, mx.zeros((captured[name].shape[-1],), dtype=mx.float32))
+        mask_f = mask.astype(mx.float32)
+        for _ in range(num_probes):
+            key_u = mx.random.key(int(seed) * 100_003 + probe_counter * 2 + 1)
+            key_s = mx.random.key(int(seed) * 100_003 + probe_counter * 2 + 2)
+            probe_counter += 1
+            u = mx.random.uniform(1e-6, 1.0 - 1e-6, shape=base_logits.shape, key=key_u)
+            sampled_y = mx.stop_gradient(mx.argmax(base_logits - mx.log(-mx.log(u)), axis=-1))
+            signs = mx.stop_gradient(
+                mx.where(mx.random.bernoulli(0.5, shape=mask.shape, key=key_s), 1.0, -1.0) * mask_f
+            )
+            mx.eval(sampled_y, signs)
+
+            def probe_logp(delta):
+                logits = runtime(**batch, perturbations=delta).logits.astype(mx.float32)
+                log_z = mx.logsumexp(logits, axis=-1)
+                chosen = mx.take_along_axis(logits, sampled_y[..., None], axis=-1)[..., 0]
+                return mx.sum(signs * (chosen - log_z))
+
+            grads = mx.grad(probe_logp)(perturbations)
+            for name, gradient in grads.items():
+                rows = _select_valid(gradient, mask).astype(mx.float32)
+                diagonal[name] = diagonal[name] + mx.sum(rows * rows, axis=0) / float(num_probes)
+            mx.eval(diagonal)
+            mx.clear_cache()
+        total_valid += n_valid
+    if total_valid == 0:
+        raise ValueError("Fisher capture requires at least one valid token")
+    result = {
+        "diagonal": {name: value / float(total_valid) for name, value in diagonal.items()},
+        "matrices": {},
+        "objective_count": total_valid,
+        "num_probes": num_probes,
+        "kind": "hutchinson_rademacher_model_fisher_pooled_boundary_positions",
+        "cross_position_blocks_included": False,
+        "mlx_enable_tf32": os.environ.get("MLX_ENABLE_TF32", "backend_default"),
+    }
+    mx.eval(result["diagonal"])
     return result
 
 
@@ -353,6 +445,140 @@ def _require_no_incident_transports(runtime: Any, site: str) -> None:
         raise ValueError("refitting this site would change an existing transport vocabulary; refit transports jointly first")
 
 
+def _output_fisher_sqrt(fisher_diagonal: Mapping[str, Any] | None, key: str, out_dim: int):
+    if fisher_diagonal is None or key not in fisher_diagonal:
+        return None, None
+    mx = _mx()
+    f_vec = mx.maximum(mx.array(fisher_diagonal[key], dtype=mx.float32), 1e-12)
+    if f_vec.shape != (out_dim,):
+        raise ValueError(f"Fisher diagonal for {key} must have shape ({out_dim},)")
+    f_norm = f_vec / mx.maximum(mx.mean(f_vec), 1e-12)
+    f_sqrt = mx.sqrt(f_norm)
+    return f_sqrt, 1.0 / mx.maximum(f_sqrt, 1e-6)
+
+
+def _compensated_target(
+    y_default: Any,
+    *,
+    input_site: str,
+    target_site: str | Sequence[str],
+    captures: Mapping[str, Any],
+    teacher_captures: Mapping[str, Any] | None,
+    drift_gain: float,
+):
+    if teacher_captures is None:
+        return y_default
+    gain = float(drift_gain)
+    if not math.isfinite(gain):
+        raise ValueError("drift_gain must be finite")
+    sites = (target_site,) if isinstance(target_site, str) else tuple(target_site)
+    if all(s in teacher_captures for s in sites):
+        y_teacher = _rows(teacher_captures[sites[0]], f"teacher {sites[0]}")
+        for extra in sites[1:]:
+            y_teacher = y_teacher + _rows(teacher_captures[extra], f"teacher {extra}")
+    else:
+        y_teacher = y_default
+    if gain != 0.0 and input_site in captures and input_site in teacher_captures:
+        t_in = _rows(teacher_captures[input_site], f"teacher {input_site}")
+        s_in = _rows(captures[input_site], f"student {input_site}")
+        if t_in.shape != s_in.shape or t_in.shape != y_teacher.shape:
+            raise ValueError("teacher/student residual-stream captures must align in shape")
+        return y_teacher + gain * (t_in - s_in)
+    return y_teacher
+
+
+def _conditional_swiglu_importance(act_weighted_np: np.ndarray, col_fisher_np: np.ndarray, ridge: float) -> np.ndarray:
+    """Exact priority-ordered Cholesky / Woodbury OBS conditional neuron importance.
+
+    Orders neurons by marginal Pullback-Fisher energy, then evaluates each neuron's
+    residual activation variance orthogonal to all higher-priority neurons via
+    O(min(N, M)^2 max(N, M)) block-Woodbury Cholesky so leaders of collinear groups
+    keep full importance while redundant copies are demoted.
+    """
+    n_rows, m_units = act_weighted_np.shape
+    act_sq = np.sum(act_weighted_np ** 2, axis=0)
+    marginal = act_sq * col_fisher_np
+    if m_units <= 1:
+        return marginal
+    order = np.argsort(-marginal)
+    a_ord = act_weighted_np[:, order]
+    lam0 = max(float(ridge), 1e-3) * max(float(np.sum(act_sq)) / max(m_units, 1), 1e-12)
+    if n_rows >= m_units:
+        h_mat = a_ord.T @ a_ord + lam0 * np.eye(m_units, dtype=np.float64)
+        cond_var_ord = np.maximum(np.diag(np.linalg.cholesky(h_mat)) ** 2 - lam0, 0.0)
+    else:
+        proj = np.eye(n_rows, dtype=np.float64)
+        cond_var_ord = np.empty(m_units, dtype=np.float64)
+        bs = 128
+        for start in range(0, m_units, bs):
+            ab = a_ord[:, start : start + bs]
+            zb = proj @ ab
+            mb = ab.T @ zb + lam0 * np.eye(ab.shape[1], dtype=np.float64)
+            lb = np.linalg.cholesky(mb)
+            cond_var_ord[start : start + bs] = np.maximum(np.diag(lb) ** 2 - lam0, 0.0)
+            vb = np.linalg.solve(lb, zb.T)
+            proj = proj - vb.T @ vb
+    cond_imp = np.empty(m_units, dtype=np.float64)
+    cond_imp[order] = cond_var_ord * col_fisher_np[order]
+    return cond_imp
+
+
+def _quantize_down_weight_gptq(
+    w_refit: np.ndarray,
+    a_kept: np.ndarray,
+    *,
+    q_gs: int,
+    q_bits: int,
+    q_mode: str,
+    deployment_dtype: Any,
+):
+    """Exact Cholesky block-GPTQ error-feedback 4-bit quantizer for down_weight."""
+    mx = _mx()
+    k = int(w_refit.shape[1])
+    n_groups = k // q_gs
+    if n_groups <= 1 or k % q_gs != 0:
+        wq, sq, bq = mx.quantize(mx.array(w_refit, dtype=deployment_dtype),
+                                 group_size=q_gs, bits=q_bits, mode=q_mode)
+        w_dep = mx.dequantize(wq, scales=sq, biases=bq,
+                              group_size=q_gs, bits=q_bits, mode=q_mode).astype(mx.float32)
+        return wq, sq, bq, w_dep
+    w_cur = w_refit.astype(np.float64).copy()
+    n_rows = int(a_kept.shape[0])
+    lam_q = 0.02 * max(float(np.sum(a_kept * a_kept)) / max(k, 1), 1e-12)
+    if n_rows < k:
+        # Woodbury inverse of (A^T A + lam_q I_k): one N x N solve instead of k x k inverse.
+        g_dual = a_kept @ a_kept.T + lam_q * np.eye(n_rows, dtype=np.float64)
+        v_mat = np.linalg.solve(g_dual, a_kept)
+        h_inv = -(a_kept.T @ v_mat) / lam_q
+        h_inv[np.diag_indices_from(h_inv)] += 1.0 / lam_q
+    else:
+        h_mat = a_kept.T @ a_kept + lam_q * np.eye(k, dtype=np.float64)
+        h_inv = np.linalg.inv(h_mat)
+    l_inv = np.linalg.cholesky(h_inv)
+    del h_inv
+    wq_list, sq_list, bq_list = [], [], []
+    for g in range(n_groups):
+        s, e = g * q_gs, (g + 1) * q_gs
+        w_blk = mx.array(w_cur[:, s:e].astype(np.float32), dtype=deployment_dtype)
+        wq_g, sq_g, bq_g = mx.quantize(w_blk, group_size=q_gs, bits=q_bits, mode=q_mode)
+        w_deq = np.asarray(
+            mx.dequantize(wq_g, scales=sq_g, biases=bq_g, group_size=q_gs, bits=q_bits, mode=q_mode).astype(mx.float32),
+            dtype=np.float64,
+        )
+        wq_list.append(wq_g)
+        sq_list.append(sq_g)
+        bq_list.append(bq_g)
+        if e < k:
+            err_g = w_cur[:, s:e] - w_deq
+            step = np.linalg.solve(l_inv[s:e, s:e], err_g.T).T
+            w_cur[:, e:] = w_cur[:, e:] - step @ l_inv[e:, s:e].T
+    wq = mx.concatenate(wq_list, axis=1)
+    sq = mx.concatenate(sq_list, axis=1)
+    bq = mx.concatenate(bq_list, axis=1)
+    w_dep = mx.dequantize(wq, scales=sq, biases=bq, group_size=q_gs, bits=q_bits, mode=q_mode).astype(mx.float32)
+    return wq, sq, bq, w_dep
+
+
 def fit_reduced_attention(
     runtime: Any,
     layer_index: int,
@@ -360,6 +586,7 @@ def fit_reduced_attention(
     *,
     input_rank: int,
     output_rank: int,
+    fisher_diagonal: Mapping[str, Any] | None = None,
     row_weights: Any = None,
     relative_ridge: float = 0.01,
     solver: str = "mlx",
@@ -418,11 +645,13 @@ def fit_reduced_attention(
             scale = mx.concatenate((scale, mx.ones_like(scale)), axis=0)
         return weight * mx.tile(scale, weight.shape[0] // scale.shape[0])[:, None]
 
+    f_sqrt, f_inv_sqrt = _output_fisher_sqrt(fisher_diagonal, prefix + "output", int(out.shape[0]))
+    out_metric = out * f_sqrt[:, None] if f_sqrt is not None else out
     qe, ke = qk_effective(q, "q_norm_weight"), qk_effective(k, "k_norm_weight")
     repeats = int(config["query_heads"]) // int(config["key_value_heads"])
     # GQA repeats each KV head consecutively, not the entire KV matrix.
     repeated_v = mx.repeat(v.reshape((-1, head_dim, v.shape[1])), repeats, axis=0).reshape((out.shape[1], v.shape[1]))
-    ve = out @ repeated_v
+    ve = out_metric @ repeated_v
     grams = [w.T @ w for w in (qe, ke, ve)]
     metric = sum(scale * g / mx.maximum(mx.sum(mx.diag(g)), 1e-12) for scale, g in zip((1.0, 1.0, 2.0), grams))
     cov = x.T @ (x * weights[:, None])
@@ -436,9 +665,9 @@ def fit_reduced_attention(
     cc = contexts.T @ (contexts * weights[:, None])
     cc = cc + ridge * mx.maximum(mx.sum(mx.diag(cc)) / cc.shape[0], 1e-12) * mx.eye(cc.shape[0])
     if quantized:
-        out_gram = out @ cc @ out.T
+        out_gram = out_metric @ cc @ out_metric.T
         v_out = _leading_basis(out_gram, output_rank, backend)
-        encoder_raw = v_out.T @ out
+        encoder_raw = v_out.T @ out_metric
         mode_scale = mx.sqrt(mx.maximum(mx.sqrt(mx.sum(encoder_raw * encoder_raw, axis=1)), 1e-6))
         encoder = encoder_raw / mode_scale[:, None]
         decoder = v_out * mode_scale[None, :]
@@ -448,10 +677,12 @@ def fit_reduced_attention(
         roots = mx.sqrt(mx.maximum(values, floor))
         square_root = (vectors * roots) @ vectors.T
         inverse_root = (vectors / roots) @ vectors.T
-        u, singular, vh = backend.svd(square_root @ out.T)
+        u, singular, vh = backend.svd(square_root @ out_metric.T)
         root_s = mx.sqrt(mx.maximum(singular[:output_rank], 0))
         encoder = (inverse_root @ (u[:, :output_rank] * root_s)).T
         decoder = (root_s[:, None] * vh[:output_rank, :]).T
+    if f_inv_sqrt is not None:
+        decoder = decoder * f_inv_sqrt[:, None]
 
     if quantized and input_rank == x.shape[1]:
         updates = {}
@@ -512,6 +743,7 @@ def fit_reduced_deltanet(
     *,
     input_rank: int,
     output_rank: int,
+    fisher_diagonal: Mapping[str, Any] | None = None,
     row_weights: Any = None,
     relative_ridge: float = 0.01,
     solver: str = "mlx",
@@ -585,14 +817,18 @@ def fit_reduced_deltanet(
             x @ basis, x, row_weights=weights, anchor=basis.T, relative_ridge=ridge, solver=solver
         )
 
+    f_sqrt, f_inv_sqrt = _output_fisher_sqrt(fisher_diagonal, prefix + "output", int(out.shape[0]))
+    out_metric = out * f_sqrt[:, None] if f_sqrt is not None else out
     cc = contexts.T @ (contexts * weights[:, None])
     cc = cc + ridge * mx.maximum(mx.sum(mx.diag(cc)) / cc.shape[0], 1e-12) * mx.eye(cc.shape[0])
-    out_gram = out @ cc @ out.T
+    out_gram = out_metric @ cc @ out_metric.T
     v_out = _leading_basis(out_gram, output_rank, backend)
-    encoder_raw = v_out.T @ out
+    encoder_raw = v_out.T @ out_metric
     mode_scale = mx.sqrt(mx.maximum(mx.sqrt(mx.sum(encoder_raw * encoder_raw, axis=1)), 1e-6))
     encoder = encoder_raw / mode_scale[:, None]
     decoder = v_out * mode_scale[None, :]
+    if f_inv_sqrt is not None:
+        decoder = decoder * f_inv_sqrt[:, None]
     if quantized and input_rank == x.shape[1]:
         updates = {}
         dense_updates = {
@@ -653,6 +889,7 @@ def fit_chart_deltanet(
     chart_count: int = 4,
     chart_rank: int = 16,
     generator_rank: int | None = None,
+    fisher_diagonal: Mapping[str, Any] | None = None,
     row_weights: Any = None,
     relative_ridge: float = 0.01,
     temperature: float = 1.0,
@@ -708,6 +945,7 @@ def fit_chart_deltanet(
     _rank(generator_rank, chart_rank + 1, "generator_rank")
     weights = _weights(row_weights, n)
 
+    f_sqrt, _ = _output_fisher_sqrt(fisher_diagonal, prefix + "output", d_out)
     xh = x.reshape(n, vh, vd)
     wh_out = w_out.reshape(d_out, vh, vd)
     head_bases, w_crushed_list = [], []
@@ -716,7 +954,8 @@ def fit_chart_deltanet(
         wh_h = wh_out[:, h, :]
         cov_h = xh_h.T @ (xh_h * weights[:, None])
         cov_h = cov_h + ridge * mx.maximum(mx.sum(mx.diag(cov_h)) / vd, 1e-12) * mx.eye(vd)
-        m_h = wh_h.T @ wh_h
+        wh_m = wh_h * f_sqrt[:, None] if f_sqrt is not None else wh_h
+        m_h = wh_m.T @ wh_m
         u_h = _leading_basis(cov_h @ m_h @ cov_h, value_rank, backend)
         rec_h = (
             u_h.T
@@ -751,7 +990,8 @@ def fit_chart_deltanet(
         axis=1,
     )
     w_res = w_out - w_full_approx
-    m_rem = w_res.T @ w_res
+    w_res_m = w_res * f_sqrt[:, None] if f_sqrt is not None else w_res
+    m_rem = w_res_m.T @ w_res_m
 
     mean = mx.sum(x * weights[:, None], axis=0)
     first = int(mx.argmax(mx.sum((x - mean) ** 2, axis=1) * weights).item())
@@ -848,10 +1088,13 @@ def fit_coalesced_deltanet(
     chart_count: int = 4,
     chart_rank: int = 16,
     generator_rank: int | None = None,
+    fisher_diagonal: Mapping[str, Any] | None = None,
+    teacher_captures: Mapping[str, Any] | None = None,
+    drift_gain: float = 1.0,
     row_weights: Any = None,
     relative_ridge: float = 0.05,
     temperature: float = 1.0,
-    kmeans_iterations: int = 4,
+    kmeans_iterations: int = 6,
     solver: str = "mlx",
 ) -> MLXFitResult:
     """Physically bypass a GatedDeltaNet block (or full DeltaNet+MLP layer) via a Chart+Generator Supernode.
@@ -884,6 +1127,15 @@ def fit_coalesced_deltanet(
     y_target = _rows(captures[prefix + "delta"], "deltanet delta")
     if coalesce_mlp:
         y_target = y_target + _rows(captures[f"mlp.{layer_index}.delta"], "mlp delta")
+    target_sites = (prefix + "delta", f"mlp.{layer_index}.delta") if coalesce_mlp else (prefix + "delta",)
+    y_target = _compensated_target(
+        y_target,
+        input_site=prefix + "input",
+        target_site=target_sites,
+        captures=captures,
+        teacher_captures=teacher_captures,
+        drift_gain=drift_gain,
+    )
     n, d_hidden = n_cur.shape
     _rank(transport_rank, min(n, d_hidden), "transport_rank")
     _rank(chart_count, n, "chart_count")
@@ -892,18 +1144,27 @@ def fit_coalesced_deltanet(
     _rank(generator_rank, chart_rank + 1, "generator_rank")
     weights = _weights(row_weights, n)
 
-    y_norm = y_target / mx.maximum(mx.sqrt(mx.sum(y_target * y_target, axis=1, keepdims=True)), 1e-6)
-    gram_n = np.asarray((y_norm * weights[:, None]) @ y_norm.T, dtype=np.float64)
+    f_sqrt = None
+    if fisher_diagonal is not None:
+        f_key = f"mlp.{layer_index}.output" if (coalesce_mlp and f"mlp.{layer_index}.output" in fisher_diagonal) else prefix + "output"
+        if f_key in fisher_diagonal:
+            f_vec = mx.maximum(mx.array(fisher_diagonal[f_key], dtype=mx.float32), 1e-12)
+            f_sqrt = mx.sqrt(f_vec / mx.maximum(mx.mean(f_vec), 1e-12))[None, :]
+
+    y_weighted = y_target * f_sqrt if f_sqrt is not None else y_target
+    y_norm = y_weighted / mx.maximum(mx.sqrt(mx.sum(y_weighted * y_weighted, axis=1, keepdims=True)), 1e-6)
+    y_norm_w = y_norm * mx.sqrt(weights)[:, None]
+    gram_n = np.asarray(y_norm_w @ y_norm_w.T, dtype=np.float64)
     _, vecs = np.linalg.eigh(gram_n)
     u_top = mx.array(vecs[:, -transport_rank:][:, ::-1].astype(np.float32))
 
-    b_cur_q, _ = np.linalg.qr(np.asarray(n_cur.T @ u_top, dtype=np.float64), mode="reduced")
+    b_cur_q, _ = np.linalg.qr(np.asarray((n_cur * mx.sqrt(weights)[:, None]).T @ u_top, dtype=np.float64), mode="reduced")
     b_cur = mx.array(b_cur_q[:, :transport_rank].astype(np.float32))
     z_parts = []
     updates = {}
     if transport_source_layer is not None:
         ctx_prev = _rows(captures[f"deltanet.{transport_source_layer}.context"], "source deltanet context")
-        b_ctx_q, _ = np.linalg.qr(np.asarray(ctx_prev.T @ u_top, dtype=np.float64), mode="reduced")
+        b_ctx_q, _ = np.linalg.qr(np.asarray((ctx_prev * mx.sqrt(weights)[:, None]).T @ u_top, dtype=np.float64), mode="reduced")
         b_ctx = mx.array(b_ctx_q[:, :transport_rank].astype(np.float32))
         z_parts.append(ctx_prev @ b_ctx)
         updates[prefix + "transport_context_basis"] = b_ctx.astype(deployment_dtype)
@@ -911,16 +1172,23 @@ def fit_coalesced_deltanet(
     updates[prefix + "transport_input_basis"] = b_cur.astype(deployment_dtype)
     z_lin = mx.concatenate(z_parts, axis=1) if len(z_parts) > 1 else z_parts[0]
     dec_lin = anchored_ridge(z_lin, y_target, row_weights=weights, relative_ridge=ridge, solver=solver)
-    updates[prefix + "transport_decoder"] = dec_lin.astype(deployment_dtype)
     y_base = z_lin @ dec_lin
     residual = y_target - y_base
 
+    # Outlier-guarded medoid / 95th-percentile k-means++ seeding so no chart
+    # collapses onto a singleton BOS/formatting outlier spike.
     mean = mx.sum(n_cur * weights[:, None], axis=0)
-    first = int(mx.argmax(mx.sum((n_cur - mean) ** 2, axis=1) * weights).item())
+    d0_np = np.asarray(mx.sum((n_cur - mean) ** 2, axis=1), dtype=np.float64)
+    w_np = np.asarray(weights, dtype=np.float64)
+    med_r = float(np.median(d0_np))
+    first = int(np.argmin(np.abs(d0_np - med_r)))
     centers = [n_cur[first]]
     nearest = mx.sum((n_cur - centers[0]) ** 2, axis=1)
     for _ in range(1, chart_count):
-        chosen = int(mx.argmax(nearest * weights).item())
+        near_np = np.asarray(nearest, dtype=np.float64)
+        cap = float(np.quantile(near_np, 0.95)) if n >= 20 else float(np.max(near_np))
+        capped = np.minimum(near_np, cap) - 1e-6 * np.maximum(near_np - cap, 0.0)
+        chosen = int(np.argmax(capped * w_np))
         centers.append(n_cur[chosen])
         nearest = mx.minimum(nearest, mx.sum((n_cur - centers[-1]) ** 2, axis=1))
     centers = mx.stack(centers)
@@ -937,43 +1205,101 @@ def fit_coalesced_deltanet(
         ])
     displacement = n_cur[:, None, :] - centers[None, :, :]
     distance = mx.sum(displacement ** 2, axis=-1)
-    scales = mx.sqrt(mx.maximum(mx.sum(distance * weights[:, None], axis=0), 1e-4))
-    res_norm = residual / mx.maximum(mx.sqrt(mx.sum(residual * residual, axis=1, keepdims=True)), 1e-6)
-    res_gram = np.asarray((res_norm * weights[:, None]) @ res_norm.T, dtype=np.float64)
-    _, r_vecs = np.linalg.eigh(res_gram)
-    need = min(chart_count * chart_rank, n)
-    u_res = mx.array(r_vecs[:, -need:][:, ::-1].astype(np.float32))
-    b_chart_q, _ = np.linalg.qr(np.asarray(n_cur.T @ u_res, dtype=np.float64), mode="reduced")
-    if b_chart_q.shape[1] < chart_count * chart_rank:
-        pad = np.eye(d_hidden, chart_count * chart_rank - b_chart_q.shape[1], dtype=np.float64)
-        b_chart_q, _ = np.linalg.qr(np.concatenate([b_chart_q, pad], axis=1), mode="reduced")
-    bases = mx.array(b_chart_q[:, : chart_count * chart_rank].astype(np.float32)).reshape(
-        d_hidden, chart_count, chart_rank
-    ).transpose(1, 0, 2)
+    assignment = mx.argmin(distance, axis=1)
+
+    # Pooled margin-calibrated chart scale: sharing a common sigma across charts
+    # cancels ||n_perp||^2 (all orthogonal nuisance dimensions) identically in
+    # softmax while calibrating median nearest-competitor log-odds to O(1).
+    dist_np = np.asarray(distance, dtype=np.float64)
+    if chart_count > 1:
+        d_sorted = np.sort(dist_np, axis=1)
+        margins = d_sorted[:, 1] - d_sorted[:, 0]
+        med_margin = max(float(np.median(margins)), 1e-4)
+        min_var = max(float(np.sum(d_sorted[:, 0] * w_np)) / max(d_hidden, 1), 1e-4)
+        pooled_sigma = math.sqrt(max(med_margin / 4.0, min_var))
+        scales = mx.full((chart_count,), pooled_sigma, dtype=mx.float32)
+    else:
+        within_var = max(float(np.sum(dist_np[:, 0] * w_np)) / max(d_hidden, 1), 1e-4)
+        scales = mx.array([math.sqrt(within_var)], dtype=mx.float32)
+
+    # Per-chart local deflated residual-pullback tangent bases (aligned to each
+    # cluster's own displacement-to-residual cross-covariance).
+    cur_res = residual * f_sqrt if f_sqrt is not None else residual
+    n_cur_np = np.asarray(n_cur, dtype=np.float64)
+    global_u, _, _ = np.linalg.svd((n_cur_np - n_cur_np.mean(axis=0)).T, full_matrices=False)
+    chart_bases = []
+    for c in range(chart_count):
+        wc = 0.95 * weights * (assignment == c) + (0.05 / chart_count) * weights
+        wc_norm = wc / mx.maximum(mx.sum(wc), 1e-12)
+        loc_c = displacement[:, c, :]
+        res_mean = mx.sum(cur_res * wc_norm[:, None], axis=0, keepdims=True)
+        res_c = cur_res - res_mean
+        res_c_norm = res_c / mx.maximum(mx.sqrt(mx.sum(res_c * res_c, axis=1, keepdims=True)), 1e-6)
+        sqrt_wc = mx.sqrt(wc_norm)[:, None]
+        res_cw = res_c_norm * sqrt_wc
+        gram_c = np.asarray(res_cw @ res_cw.T, dtype=np.float64)
+        _, vecs_c = np.linalg.eigh(gram_c)
+        k_c = min(chart_rank, n)
+        u_c = mx.array(vecs_c[:, -k_c:][:, ::-1].astype(np.float32))
+        pull_c = np.asarray((loc_c * sqrt_wc).T @ u_c, dtype=np.float64)
+        q_c, _ = np.linalg.qr(pull_c, mode="reduced")
+        if q_c.shape[1] < chart_rank:
+            need_pad = chart_rank - q_c.shape[1]
+            pad_cols = global_u[:, :need_pad] if global_u.shape[1] >= need_pad else np.eye(d_hidden, need_pad, dtype=np.float64)
+            q_c, _ = np.linalg.qr(np.concatenate([q_c, pad_cols], axis=1), mode="reduced")
+        b_c = mx.array(q_c[:, :chart_rank].astype(np.float32))
+        chart_bases.append(b_c)
+        # Deflate residual explained by chart c on its basin so overlapping charts specialize.
+        coords_c = loc_c @ b_c
+        dec_c = anchored_ridge(coords_c, cur_res, row_weights=wc_norm, relative_ridge=max(ridge, 0.1), solver=solver)
+        cur_res = cur_res - (assignment == c).astype(mx.float32)[:, None] * (coords_c @ dec_c)
+    bases = mx.stack(chart_bases, axis=0)
+
     encoders = mx.broadcast_to(mx.eye(chart_rank + 1)[:, :generator_rank], (chart_count, chart_rank + 1, generator_rank))
-    membership = mx.softmax(-0.5 * distance / (scales[None, :] ** 2 * temperature), axis=-1)
+    neg_e = -0.5 * distance / (scales[None, :] ** 2 * temperature)
+    membership = mx.softmax(neg_e, axis=-1)
     coordinates = mx.einsum("nch,chr->ncr", displacement, bases)
     augmented = mx.concatenate((mx.ones((n, chart_count, 1)), coordinates), axis=-1)
     features = (membership[:, :, None] * mx.einsum("ncr,crg->ncg", augmented, encoders)).reshape((n, -1))
-    decoded = anchored_ridge(
-        features, residual, row_weights=weights, relative_ridge=max(ridge, 0.1), solver=solver
-    ).reshape((chart_count, generator_rank, d_hidden))
-    for k_name, val in (
-        ("chart_centers", centers),
-        ("chart_bases", bases),
-        ("chart_distance_scales", scales),
-        ("local_generator_encoders", encoders),
-        ("chart_mode_decoders", decoded),
-    ):
-        updates[prefix + k_name] = val.astype(deployment_dtype)
+
+    fit_weights = weights
+    in_basin_mask = None
     if energy_skip_quantile is not None:
         q_val = _positive(energy_skip_quantile, "energy_skip_quantile")
         if q_val > 1.0:
             raise ValueError("energy_skip_quantile must lie in (0, 1]")
-        neg_e = -0.5 * distance / (scales[None, :] ** 2 * temperature)
         free_e = np.asarray(-mx.logsumexp(neg_e, axis=-1), dtype=np.float64)
         thr = float(np.quantile(free_e, q_val))
         updates[prefix + "energy_threshold"] = mx.array(thr, dtype=mx.float32)
+        in_basin_mask = free_e <= thr
+        # Refit transport subspace + decoders strictly on the in-basin tokens that
+        # actually execute the supernode at runtime (anchored_ridge regularizes).
+        if int(np.sum(in_basin_mask)) >= transport_rank and not np.all(in_basin_mask):
+            basin_w = np.where(in_basin_mask, 1.0, 0.0).astype(np.float32)
+            fit_weights = _weights(weights * mx.array(basin_w), n)
+            sqrt_fw = mx.sqrt(fit_weights)[:, None]
+            y_norm_b = y_norm * sqrt_fw
+            gram_b = np.asarray(y_norm_b @ y_norm_b.T, dtype=np.float64)
+            _, vecs_b = np.linalg.eigh(gram_b)
+            u_top_b = mx.array(vecs_b[:, -transport_rank:][:, ::-1].astype(np.float32))
+            b_cur_qb, _ = np.linalg.qr(
+                np.asarray((n_cur * sqrt_fw).T @ u_top_b, dtype=np.float64), mode="reduced"
+            )
+            b_cur = mx.array(b_cur_qb[:, :transport_rank].astype(np.float32))
+            updates[prefix + "transport_input_basis"] = b_cur.astype(deployment_dtype)
+            z_parts_b = []
+            if transport_source_layer is not None:
+                b_ctx_qb, _ = np.linalg.qr(
+                    np.asarray((ctx_prev * sqrt_fw).T @ u_top_b, dtype=np.float64), mode="reduced"
+                )
+                b_ctx = mx.array(b_ctx_qb[:, :transport_rank].astype(np.float32))
+                updates[prefix + "transport_context_basis"] = b_ctx.astype(deployment_dtype)
+                z_parts_b.append(ctx_prev @ b_ctx)
+            z_parts_b.append(n_cur @ b_cur)
+            z_lin = mx.concatenate(z_parts_b, axis=1) if len(z_parts_b) > 1 else z_parts_b[0]
+            dec_lin = anchored_ridge(z_lin, y_target, row_weights=fit_weights, relative_ridge=ridge, solver=solver)
+            y_base = z_lin @ dec_lin
+            residual = y_target - y_base
         remove = ()
     else:
         remove = [
@@ -983,6 +1309,19 @@ def fit_coalesced_deltanet(
         if coalesce_mlp:
             mlp_prefix = f"mlp.{layer_index}."
             remove.extend(k for k in p if k.startswith(mlp_prefix))
+
+    updates[prefix + "transport_decoder"] = dec_lin.astype(deployment_dtype)
+    decoded = anchored_ridge(
+        features, residual, row_weights=fit_weights, relative_ridge=max(ridge, 0.1), solver=solver
+    ).reshape((chart_count, generator_rank, d_hidden))
+    for k_name, val in (
+        ("chart_centers", centers),
+        ("chart_bases", bases),
+        ("chart_distance_scales", scales),
+        ("local_generator_encoders", encoders),
+        ("chart_mode_decoders", decoded),
+    ):
+        updates[prefix + k_name] = val.astype(deployment_dtype)
     mx.eval(updates)
     override = {"temperature": temperature, "coalesced_mlp": bool(coalesce_mlp)}
     if transport_source_layer is not None:
@@ -994,6 +1333,15 @@ def fit_coalesced_deltanet(
     )
     y_chart = y_base + features @ decoded.reshape((-1, d_hidden))
     err = mx.sqrt(mx.sum((y_chart - y_target) ** 2) / mx.maximum(mx.sum(y_target ** 2), 1e-12))
+    memb_np = np.maximum(np.asarray(membership, dtype=np.float64), 1e-12)
+    norm_ent = float(
+        np.mean(-np.sum(memb_np * np.log(memb_np), axis=-1)) / max(math.log(max(chart_count, 2)), 1e-12)
+    ) if chart_count > 1 else 0.0
+    in_basin_err = float(err.item())
+    if in_basin_mask is not None and np.any(in_basin_mask):
+        diff_np = np.asarray(y_chart - y_target, dtype=np.float64)[in_basin_mask]
+        targ_np = np.asarray(y_target, dtype=np.float64)[in_basin_mask]
+        in_basin_err = float(np.sqrt(np.sum(diff_np ** 2) / max(float(np.sum(targ_np ** 2)), 1e-12)))
     return MLXFitResult(fitted, updates, {
         "kind": "coalesced_chart_transport_supernode",
         "solver": solver,
@@ -1006,6 +1354,8 @@ def fit_coalesced_deltanet(
         "chart_rank": chart_rank,
         "generator_rank": generator_rank,
         "relative_error": float(err.item()),
+        "in_basin_relative_error": in_basin_err,
+        "chart_routing_normalized_entropy": norm_ent,
         "deployment_dtype": str(deployment_dtype),
         "heldout_confirmation": False,
         "mlx_enable_tf32": os.environ.get("MLX_ENABLE_TF32", "backend_default"),
@@ -1051,10 +1401,16 @@ def fit_deltanet_carrier_basis(
     weights = _weights(row_weights, q_rows.shape[0])
     q = q_rows.reshape((-1, kh, kd))
     k = k_rows.reshape((-1, kh, kd))
-    fq = fk = None
+    # Lift q = kd^{-1/2} q_hat onto the unit sphere matching ||k||_2 = 1 so q
+    # and k covariances and Fisher pullbacks live in identical dimensionless units.
+    q_unit = q * math.sqrt(float(kd))
+    fq_unit = fk = None
     if fisher_diagonal is not None:
         if prefix + "q" in fisher_diagonal:
-            fq = mx.maximum(mx.array(fisher_diagonal[prefix + "q"], dtype=mx.float32).reshape((kh, kd)), 1e-12)
+            fq_unit = mx.maximum(
+                mx.array(fisher_diagonal[prefix + "q"], dtype=mx.float32).reshape((kh, kd)) / float(kd),
+                1e-12,
+            )
         if prefix + "k" in fisher_diagonal:
             fk = mx.maximum(mx.array(fisher_diagonal[prefix + "k"], dtype=mx.float32).reshape((kh, kd)), 1e-12)
 
@@ -1062,18 +1418,24 @@ def fit_deltanet_carrier_basis(
     retained_num = 0.0
     retained_den = 0.0
     for h in range(kh):
-        qh_rows, kh_rows = q[:, h, :], k[:, h, :]
+        qh_rows, kh_rows = q_unit[:, h, :], k[:, h, :]
         cov_q = qh_rows.T @ (qh_rows * weights[:, None])
         cov_k = kh_rows.T @ (kh_rows * weights[:, None])
         cov = cov_q + cov_k
-        if fq is not None or fk is not None:
-            wq = fq[h] if fq is not None else mx.ones((kd,), dtype=mx.float32)
-            wk = fk[h] if fk is not None else mx.ones((kd,), dtype=mx.float32)
-            wq = wq / mx.maximum(mx.mean(wq), 1e-12)
-            wk = wk / mx.maximum(mx.mean(wk), 1e-12)
-            gram = cov_q @ (wq[:, None] * cov_q) + cov_k @ (wk[:, None] * cov_k)
+        if fq_unit is not None or fk is not None:
+            wq_raw = fq_unit[h] if fq_unit is not None else (fk[h] if fk is not None else mx.ones((kd,), dtype=mx.float32))
+            wk_raw = fk[h] if fk is not None else (fq_unit[h] if fq_unit is not None else mx.ones((kd,), dtype=mx.float32))
+            joint_mean = mx.maximum(0.5 * (mx.mean(wq_raw) + mx.mean(wk_raw)), 1e-12)
+            wq = wq_raw / joint_mean
+            wk = wk_raw / joint_mean
         else:
-            gram = cov
+            wq = mx.ones((kd,), dtype=mx.float32)
+            wk = mx.ones((kd,), dtype=mx.float32)
+        # Guaranteed-PSD joint pullback + symmetric readout cross-Gram (q_hat <-> k).
+        cq_w = cov_q * mx.sqrt(wq)[None, :]
+        ck_w = cov_k * mx.sqrt(wk)[None, :]
+        sum_w = cq_w + ck_w
+        gram = 0.5 * (sum_w @ sum_w.T + cq_w @ cq_w.T + ck_w @ ck_w.T)
         if ridge > 0:
             gram = gram + ridge * mx.maximum(mx.sum(mx.diag(gram)) / kd, 1e-12) * mx.eye(kd)
         u_h = _leading_basis(gram, carrier_rank, backend)
@@ -1092,7 +1454,7 @@ def fit_deltanet_carrier_basis(
         layer_overrides={layer_index: {"deltanet": {"carrier_rank": carrier_rank}}},
     )
     return MLXFitResult(updated_runtime, updates, {
-        "kind": "fisher_weighted_deltanet_carrier_basis" if (fq is not None or fk is not None) else "second_moment_deltanet_carrier_basis",
+        "kind": "fisher_weighted_deltanet_carrier_basis" if (fq_unit is not None or fk is not None) else "second_moment_deltanet_carrier_basis",
         "solver": solver,
         "capture_rows": int(q_rows.shape[0]),
         "key_heads": kh,
@@ -1100,7 +1462,7 @@ def fit_deltanet_carrier_basis(
         "carrier_rank": carrier_rank,
         "compression_ratio": float(carrier_rank / kd),
         "retained_energy_fraction": float(retained_num / max(retained_den, 1e-12)),
-        "fisher_weighted": bool(fq is not None or fk is not None),
+        "fisher_weighted": bool(fq_unit is not None or fk is not None),
         "deployment_dtype": str(deployment_dtype),
         "heldout_confirmation": False,
         "mlx_enable_tf32": os.environ.get("MLX_ENABLE_TF32", "backend_default"),
@@ -1143,6 +1505,8 @@ def fit_chart_mlp(
     chart_count: int = 4,
     chart_rank: int = 16,
     generator_rank: int | None = None,
+    teacher_captures: Mapping[str, Any] | None = None,
+    drift_gain: float = 1.0,
     row_weights: Any = None,
     relative_ridge: float = 0.01,
     temperature: float = 1.0,
@@ -1174,7 +1538,14 @@ def fit_chart_mlp(
     _require_no_incident_transports(runtime, prefix[:-1])
     source_weight = next(runtime.parameters[prefix + key] for key in ("affine_weight", "gate_weight") if prefix + key in runtime.parameters)
     deployment_dtype = source_weight.dtype
-    x, y = _rows(captures[prefix + "normalized"], "MLP inputs"), _rows(captures[prefix + "output"], "MLP targets")
+    x, y_raw = _rows(captures[prefix + "normalized"], "MLP inputs"), _rows(captures[prefix + "output"], "MLP targets")
+    if runtime.layers[layer_index]["mlp"].get("output_norm", {}).get("kind") == "identity":
+        y = _compensated_target(
+            y_raw, input_site=prefix + "input", target_site=prefix + "output",
+            captures=captures, teacher_captures=teacher_captures, drift_gain=drift_gain,
+        )
+    else:
+        y = y_raw
     if x.shape != y.shape:
         raise ValueError("Qwen MLP input/output captures must align in hidden space")
     n, hidden = x.shape
@@ -1417,6 +1788,22 @@ def optimize_trajectory(
     })
 
 
+def _resolve_fisher_diagonal(
+    runtime: Any,
+    batches: Sequence[Mapping[str, Any]],
+    sites: Sequence[str],
+    *,
+    fisher_estimator: str,
+    fisher_max_tokens: int,
+    fisher_probes: int,
+):
+    if fisher_estimator == "hutchinson":
+        return capture_hutchinson_model_fisher(runtime, batches, sites, num_probes=fisher_probes)["diagonal"]
+    if fisher_estimator == "empirical":
+        return capture_empirical_token_fisher(runtime, batches, sites, max_tokens=fisher_max_tokens)["diagonal"]
+    raise ValueError("fisher_estimator must be 'hutchinson' or 'empirical'")
+
+
 def allocate_waterfill_attention_ranks(
     runtime: Any,
     batches: Sequence[Mapping[str, Any]],
@@ -1426,6 +1813,8 @@ def allocate_waterfill_attention_ranks(
     rank_step: int = 1,
     min_rank: int = 1,
     fisher_max_tokens: int = 32,
+    fisher_estimator: str = "hutchinson",
+    fisher_probes: int = 8,
 ) -> dict[str, Any]:
     """Allocate per-layer (input_rank, output_rank) via KKT Fisher water-filling.
 
@@ -1452,7 +1841,10 @@ def allocate_waterfill_attention_ranks(
     in_sites = [p + "normalized" for p in prefixes]
     ctx_sites = [p + "context" for p in prefixes]
     captures = capture_runtime_rows(runtime, batches, out_sites + in_sites + ctx_sites)
-    fisher = capture_empirical_token_fisher(runtime, batches, out_sites, max_tokens=fisher_max_tokens)
+    fisher_diag = _resolve_fisher_diagonal(
+        runtime, batches, out_sites,
+        fisher_estimator=fisher_estimator, fisher_max_tokens=fisher_max_tokens, fisher_probes=fisher_probes,
+    )
 
     layer_specs = {}
     for l, prefix in zip(indices, prefixes):
@@ -1460,14 +1852,19 @@ def allocate_waterfill_attention_ranks(
         if prefix + "input_basis" in p or prefix + "output_encoder_weight" in p:
             raise ValueError("water-filling requires exact source attention layers")
         y = np.asarray(captures[prefix + "output"].astype(mx.float32), dtype=np.float64)
-        f_diag = np.asarray(fisher["diagonal"][prefix + "output"].astype(mx.float32), dtype=np.float64)
+        f_diag = np.asarray(fisher_diag[prefix + "output"].astype(mx.float32), dtype=np.float64)
         omega = max(float(np.mean(np.sum((y * y) * f_diag[None, :], axis=1))), 1e-12)
+        f_sqrt_arr = mx.sqrt(
+            mx.maximum(mx.array(f_diag, dtype=mx.float32), 1e-12)
+            / mx.maximum(mx.mean(mx.array(f_diag, dtype=mx.float32)), 1e-12)
+        )[:, None]
         x = captures[prefix + "normalized"].astype(mx.float32)
         c = captures[prefix + "context"].astype(mx.float32)
 
         if "deltanet" in runtime.layers[l]:
             dc = runtime.layers[l]["deltanet"]
             qkv, z, out = (p[prefix + key].astype(mx.float32) for key in ("qkv_weight", "z_weight", "output_decoder_weight"))
+            out_f = out * f_sqrt_arr
             hidden = int(qkv.shape[1])
             in_proj_width = int(qkv.shape[0] + z.shape[0])
             out_width = int(out.shape[1])
@@ -1488,12 +1885,13 @@ def allocate_waterfill_attention_ranks(
                 z_eff = z * gain_v
             else:
                 z_eff = z
-            ve = out @ v_w
-            ze = out @ z_eff
+            ve = out_f @ v_w
+            ze = out_f @ z_eff
             grams = [w.T @ w for w in (q_w, k_w, ve, ze)]
             metric = sum(scale * g / mx.maximum(mx.sum(mx.diag(g)), 1e-12) for scale, g in zip((1.0, 1.0, 2.0, 1.0), grams))
         else:
             q, k, v, out = (p[prefix + key].astype(mx.float32) for key in ("q_weight", "k_weight", "v_weight", "output_decoder_weight"))
+            out_f = out * f_sqrt_arr
             hidden = int(q.shape[1])
             q_width = int(q.shape[0])
             kv_width = int(k.shape[0])
@@ -1519,7 +1917,7 @@ def allocate_waterfill_attention_ranks(
             qe, ke = qk_effective(q, "q_norm_weight"), qk_effective(k, "k_norm_weight")
             repeats = int(config["query_heads"]) // int(config["key_value_heads"])
             repeated_v = mx.repeat(v.reshape((-1, head_dim, v.shape[1])), repeats, axis=0).reshape((out.shape[1], v.shape[1]))
-            ve = out @ repeated_v
+            ve = out_f @ repeated_v
             grams = [w.T @ w for w in (qe, ke, ve)]
             metric = sum(scale * g / mx.maximum(mx.sum(mx.diag(g)), 1e-12) for scale, g in zip((1.0, 1.0, 2.0), grams))
 
@@ -1529,7 +1927,7 @@ def allocate_waterfill_attention_ranks(
         ev_x = mx.linalg.eigvalsh((pb_in + pb_in.T) * 0.5, stream=mx.cpu)
         cov_c = (c.T @ c) / c.shape[0]
         cov_c_reg = cov_c + 0.15 * mx.maximum(mx.sum(mx.diag(cov_c)) / out_width, 1e-12) * mx.eye(out_width)
-        out_gram = out @ cov_c_reg @ out.T
+        out_gram = out_f @ cov_c_reg @ out_f.T
         ev_o = mx.linalg.eigvalsh((out_gram + out_gram.T) * 0.5, stream=mx.cpu)
         mx.eval(ev_x, ev_o)
         ex_np = np.maximum(np.asarray(ev_x, dtype=np.float64)[::-1], 0.0)
@@ -1628,6 +2026,8 @@ def allocate_waterfill_joint_ranks(
     rank_step: int = 1,
     min_rank: int = 384,
     fisher_max_tokens: int = 32,
+    fisher_estimator: str = "hutchinson",
+    fisher_probes: int = 8,
 ) -> dict[str, Any]:
     """Joint KKT Pullback-Fisher water-filling across all attention and MLP blocks.
 
@@ -1647,7 +2047,10 @@ def allocate_waterfill_joint_ranks(
     layer_count = len(runtime.layers)
     mlp_sites = [f"mlp.{l}.output" for l in range(layer_count)]
     captures = capture_runtime_rows(runtime, batches, mlp_sites)
-    fisher = capture_empirical_token_fisher(runtime, batches, mlp_sites, max_tokens=fisher_max_tokens)
+    fisher_diag = _resolve_fisher_diagonal(
+        runtime, batches, mlp_sites,
+        fisher_estimator=fisher_estimator, fisher_max_tokens=fisher_max_tokens, fisher_probes=fisher_probes,
+    )
 
     mlp_candidates = []
     for l in range(layer_count):
@@ -1671,7 +2074,7 @@ def allocate_waterfill_joint_ranks(
         if rem_mlp <= 0:
             continue
         y = np.asarray(captures[prefix + "output"].astype(mx.float32), dtype=np.float64)
-        f_diag = np.asarray(fisher["diagonal"][prefix + "output"].astype(mx.float32), dtype=np.float64)
+        f_diag = np.asarray(fisher_diag[prefix + "output"].astype(mx.float32), dtype=np.float64)
         omega_mlp = max(float(np.mean(np.sum((y * y) * f_diag[None, :], axis=1))), 1e-12)
         dist_mlp = omega_mlp * (err_rel ** 2)
         mlp_candidates.append({
@@ -1709,6 +2112,8 @@ def allocate_waterfill_joint_ranks(
             rank_step=rank_step,
             min_rank=min_rank,
             fisher_max_tokens=fisher_max_tokens,
+            fisher_estimator=fisher_estimator,
+            fisher_probes=fisher_probes,
         )
         mu = attn_probe["lagrange_multiplier_mu"]
         worst = max(selected_mlps, key=lambda s: s["distortion_per_scalar"], default=None)
@@ -1735,6 +2140,8 @@ def allocate_waterfill_joint_ranks(
             rank_step=rank_step,
             min_rank=min_rank,
             fisher_max_tokens=fisher_max_tokens,
+            fisher_estimator=fisher_estimator,
+            fisher_probes=fisher_probes,
         )
     else:
         attn_schedule = {
@@ -1765,6 +2172,8 @@ def allocate_waterfill_deltanet_carrier_ranks(
     rank_step: int = 32,
     min_rank: int = 32,
     fisher_max_tokens: int = 16,
+    fisher_estimator: str = "hutchinson",
+    fisher_probes: int = 8,
     captures: Mapping[str, Any] | None = None,
     fisher_diagonal: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1800,8 +2209,10 @@ def allocate_waterfill_deltanet_carrier_ranks(
     if captures is None or any(s not in captures for s in needed_sites):
         captures = capture_runtime_rows(runtime, batches, needed_sites)
     if fisher_diagonal is None or any(s not in fisher_diagonal for s in needed_sites):
-        fisher = capture_empirical_token_fisher(runtime, batches, needed_sites, max_tokens=fisher_max_tokens)
-        fisher_diagonal = fisher["diagonal"]
+        fisher_diagonal = _resolve_fisher_diagonal(
+            runtime, batches, needed_sites,
+            fisher_estimator=fisher_estimator, fisher_max_tokens=fisher_max_tokens, fisher_probes=fisher_probes,
+        )
 
     total_exact_scalars = 0
     layer_specs = {}
@@ -1819,20 +2230,27 @@ def allocate_waterfill_deltanet_carrier_ranks(
         f_out = np.asarray(fisher_diagonal[prefix + "output"].astype(mx.float32), dtype=np.float64)
         omega = max(float(np.mean(np.sum((y * y) * f_out[None, :], axis=1))), 1e-12)
 
-        q = captures[prefix + "q"].astype(mx.float32).reshape((-1, kh, kd))
+        q_unit = captures[prefix + "q"].astype(mx.float32).reshape((-1, kh, kd)) * math.sqrt(float(kd))
         k = captures[prefix + "k"].astype(mx.float32).reshape((-1, kh, kd))
-        fq = mx.maximum(mx.array(fisher_diagonal[prefix + "q"], dtype=mx.float32).reshape((kh, kd)), 1e-12)
+        fq_unit = mx.maximum(
+            mx.array(fisher_diagonal[prefix + "q"], dtype=mx.float32).reshape((kh, kd)) / float(kd),
+            1e-12,
+        )
         fk = mx.maximum(mx.array(fisher_diagonal[prefix + "k"], dtype=mx.float32).reshape((kh, kd)), 1e-12)
-        n_rows = float(q.shape[0])
+        n_rows = float(q_unit.shape[0])
 
         head_evs = []
         for h in range(kh):
-            qh, kh_rows = q[:, h, :], k[:, h, :]
+            qh, kh_rows = q_unit[:, h, :], k[:, h, :]
             cov_q = (qh.T @ qh) / n_rows
             cov_k = (kh_rows.T @ kh_rows) / n_rows
-            wq = fq[h] / mx.maximum(mx.mean(fq[h]), 1e-12)
-            wk = fk[h] / mx.maximum(mx.mean(fk[h]), 1e-12)
-            gram = cov_q @ (wq[:, None] * cov_q) + cov_k @ (wk[:, None] * cov_k)
+            joint_mean = mx.maximum(0.5 * (mx.mean(fq_unit[h]) + mx.mean(fk[h])), 1e-12)
+            wq = fq_unit[h] / joint_mean
+            wk = fk[h] / joint_mean
+            cq_w = cov_q * mx.sqrt(wq)[None, :]
+            ck_w = cov_k * mx.sqrt(wk)[None, :]
+            sum_w = cq_w + ck_w
+            gram = 0.5 * (sum_w @ sum_w.T + cq_w @ cq_w.T + ck_w @ ck_w.T)
             ev = mx.linalg.eigvalsh((gram + gram.T) * 0.5, stream=mx.cpu)
             head_evs.append(ev)
         mx.eval(head_evs)
@@ -1928,6 +2346,7 @@ def fit_chart_attention(
     chart_count: int = 4,
     chart_rank: int = 16,
     generator_rank: int | None = None,
+    fisher_diagonal: Mapping[str, Any] | None = None,
     row_weights: Any = None,
     relative_ridge: float = 0.01,
     temperature: float = 1.0,
@@ -1983,6 +2402,7 @@ def fit_chart_attention(
     _rank(generator_rank, chart_rank + 1, "generator_rank")
     weights = _weights(row_weights, n)
 
+    f_sqrt, _ = _output_fisher_sqrt(fisher_diagonal, prefix + "output", d_out)
     xh = x.reshape(n, qh, d_head)
     wh_out = w_out.reshape(d_out, qh, d_head)
     head_bases, w_crushed_list = [], []
@@ -1991,7 +2411,8 @@ def fit_chart_attention(
         wh_h = wh_out[:, h, :]
         cov_h = xh_h.T @ (xh_h * weights[:, None])
         cov_h = cov_h + ridge * mx.maximum(mx.sum(mx.diag(cov_h)) / d_head, 1e-12) * mx.eye(d_head)
-        m_h = wh_h.T @ wh_h
+        wh_m = wh_h * f_sqrt[:, None] if f_sqrt is not None else wh_h
+        m_h = wh_m.T @ wh_m
         u_h = _leading_basis(cov_h @ m_h @ cov_h, value_rank, backend)
         rec_h = (
             u_h.T
@@ -2026,7 +2447,8 @@ def fit_chart_attention(
         axis=1,
     )
     w_res = w_out - w_full_approx
-    m_rem = w_res.T @ w_res
+    w_res_m = w_res * f_sqrt[:, None] if f_sqrt is not None else w_res
+    m_rem = w_res_m.T @ w_res_m
 
     mean = mx.sum(x * weights[:, None], axis=0)
     first = int(mx.argmax(mx.sum((x - mean) ** 2, axis=1) * weights).item())
@@ -2119,20 +2541,24 @@ def fit_bottleneck_swiglu(
     intermediate_rank: int,
     cluster_count: int = 4,
     fisher_diagonal: Mapping[str, Any] | None = None,
+    teacher_captures: Mapping[str, Any] | None = None,
+    drift_gain: float = 1.0,
     row_weights: Any = None,
     relative_ridge: float = 0.25,
+    conditional_selection: bool = True,
+    gptq_error_feedback: bool = True,
 ) -> MLXFitResult:
     """Compress a SwiGLU MLP to ``intermediate_rank`` channels and partition into co-activating neuron clusters.
 
-    1. Scores each intermediate neuron j by its Pullback-Fisher energy:
-           I_j = E_w[(silu(gate_j) * up_j)^2] * sum_i F_{mlp.l.output, i} * W_{down, i, j}^2
+    1. Scores each intermediate neuron j by priority-ordered Cholesky / Woodbury OBS
+       conditional Pullback-Fisher energy (demoting collinear duplicates that W_refit absorbs).
     2. Partitions the ``intermediate_rank`` surviving neurons into ``cluster_count`` balanced,
        contiguous co-activating neuron clusters via spectral SVD on standardized log firing energy.
     3. Slices ``gate_weight`` and ``up_weight`` (including 4-bit ``.scales`` and ``.biases``
        when quantized) bit-exactly in clustered order with zero requantization loss.
-    4. Refits ``down_weight`` via dual anchored ridge around the kept columns ``W_0`` so
-       surviving neurons absorb the dropped residual along the calibration subspace while
-       preserving exact original columns ``W_0`` in all orthogonal directions.
+    4. Refits ``down_weight`` via auto-switched primal/dual anchored ridge around ``W_0``
+       (with optional closed-form residual-stream drift cancellation when ``teacher_captures``
+       is supplied), followed by group-wise block-GPTQ error-feedback 4-bit quantization.
     """
     mx = _mx()
     ridge = _positive(relative_ridge, "relative_ridge")
@@ -2166,7 +2592,14 @@ def fit_bottleneck_swiglu(
     full_inter = int(gw.shape[0])
     _rank(intermediate_rank, full_inter, "intermediate_rank")
     x = _rows(captures[prefix + "normalized"], "MLP normalized inputs")
-    y = _rows(captures[prefix + "output"], "MLP output targets")
+    y_raw = _rows(captures[prefix + "output"], "MLP output targets")
+    if runtime.layers[layer_index]["mlp"].get("output_norm", {}).get("kind") == "identity":
+        y = _compensated_target(
+            y_raw, input_site=prefix + "input", target_site=prefix + "output",
+            captures=captures, teacher_captures=teacher_captures, drift_gain=drift_gain,
+        )
+    else:
+        y = y_raw
     if x.shape != y.shape:
         raise ValueError("MLP normalized/output capture shapes must match")
     weights = _weights(row_weights, x.shape[0])
@@ -2178,15 +2611,19 @@ def fit_bottleneck_swiglu(
     act_np = np.asarray(act, dtype=np.float32)
     dw_np = np.asarray(dw, dtype=np.float32)
     w_np = np.asarray(weights, dtype=np.float32)
+    sqrt_w = np.sqrt(w_np.astype(np.float64))[:, None]
     if fisher_diagonal is not None and prefix + "output" in fisher_diagonal:
         f_np = np.maximum(np.asarray(mx.array(fisher_diagonal[prefix + "output"], dtype=mx.float32)), 1e-12)
         f_np = f_np / max(float(np.mean(f_np)), 1e-12)
     else:
         f_np = np.ones((dw_np.shape[0],), dtype=np.float32)
 
-    act_sq = np.sum((act_np ** 2) * w_np[:, None], axis=0)
-    col_fisher = np.sum(f_np[:, None] * (dw_np ** 2), axis=0)
-    importance = act_sq * col_fisher
+    col_fisher = np.sum(f_np[:, None] * (dw_np ** 2), axis=0).astype(np.float64)
+    if conditional_selection and intermediate_rank < full_inter:
+        importance = _conditional_swiglu_importance(act_np.astype(np.float64) * sqrt_w, col_fisher, ridge)
+    else:
+        act_sq = np.sum((act_np.astype(np.float64) ** 2) * w_np.astype(np.float64)[:, None], axis=0)
+        importance = act_sq * col_fisher
     top_sorted = np.sort(np.argsort(-importance)[:intermediate_rank])
     retained_fraction = float(np.sum(importance[top_sorted]) / max(float(np.sum(importance)), 1e-12))
 
@@ -2224,18 +2661,22 @@ def fit_bottleneck_swiglu(
                 updates[prefix + wname + ".biases"] = p[prefix + wname + ".biases"][top_mx]
 
     dw_kept = dw_np[:, selected_order]
-    if intermediate_rank == full_inter:
+    A = act_np[:, selected_order].astype(np.float64) * sqrt_w
+    if intermediate_rank == full_inter and teacher_captures is None:
         W_refit = dw_kept
     else:
-        sqrt_w = np.sqrt(w_np.astype(np.float64))[:, None]
-        A = act_np[:, selected_order].astype(np.float64) * sqrt_w
         Y = np.asarray(y, dtype=np.float64) * sqrt_w
         W0 = dw_kept.T.astype(np.float64)
         R = Y - A @ W0
-        G_dual = A @ A.T
-        lam = ridge * max(float(np.trace(G_dual)) / A.shape[0], 1e-12)
-        alpha = np.linalg.solve(G_dual + lam * np.eye(A.shape[0]), R)
-        W_refit = (W0 + A.T @ alpha).T.astype(np.float32)
+        lam = ridge * max(float(np.sum(A * A)) / max(A.shape[1], 1), 1e-12)
+        if A.shape[0] <= A.shape[1]:
+            g_dual = A @ A.T
+            alpha = np.linalg.solve(g_dual + lam * np.eye(A.shape[0], dtype=np.float64), R)
+            W_refit = (W0 + A.T @ alpha).T.astype(np.float32)
+        else:
+            g_primal = A.T @ A
+            delta_w = np.linalg.solve(g_primal + lam * np.eye(A.shape[1], dtype=np.float64), A.T @ R)
+            W_refit = (W0 + delta_w).T.astype(np.float32)
 
     if eff_clusters > 1:
         act_ord = act_np[:, selected_order].reshape(act_np.shape[0], eff_clusters, -1)
@@ -2245,12 +2686,17 @@ def fit_bottleneck_swiglu(
         )
 
     if quantized:
-        wq, sq, bq = mx.quantize(mx.array(W_refit, dtype=deployment_dtype),
-                                 group_size=q_gs, bits=q_bits, mode=q_mode)
+        if gptq_error_feedback:
+            wq, sq, bq, w_dep = _quantize_down_weight_gptq(
+                W_refit, A, q_gs=q_gs, q_bits=q_bits, q_mode=q_mode, deployment_dtype=deployment_dtype
+            )
+        else:
+            wq, sq, bq = mx.quantize(mx.array(W_refit, dtype=deployment_dtype),
+                                     group_size=q_gs, bits=q_bits, mode=q_mode)
+            w_dep = mx.dequantize(wq, scales=sq, biases=bq, group_size=q_gs, bits=q_bits, mode=q_mode).astype(mx.float32)
         updates[prefix + "down_weight"] = wq
         updates[prefix + "down_weight.scales"] = sq
         updates[prefix + "down_weight.biases"] = bq
-        w_dep = mx.dequantize(wq, scales=sq, biases=bq, group_size=q_gs, bits=q_bits, mode=q_mode).astype(mx.float32)
     else:
         updates[prefix + "down_weight"] = mx.array(W_refit, dtype=deployment_dtype)
         w_dep = updates[prefix + "down_weight"].astype(mx.float32)
@@ -2294,6 +2740,8 @@ def allocate_waterfill_mlp_intermediates(
     rank_step: int = 1024,
     min_rank: int = 6144,
     fisher_max_tokens: int = 8,
+    fisher_estimator: str = "hutchinson",
+    fisher_probes: int = 8,
     captures: Mapping[str, Any] | None = None,
     fisher_diagonal: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -2323,9 +2771,10 @@ def allocate_waterfill_mlp_intermediates(
     if captures is None or any(s not in captures for s in needed):
         captures = capture_runtime_rows(runtime, batches, needed)
     if fisher_diagonal is None or any(s not in fisher_diagonal for s in out_sites):
-        fisher_diagonal = capture_empirical_token_fisher(
-            runtime, batches, out_sites, max_tokens=fisher_max_tokens
-        )["diagonal"]
+        fisher_diagonal = _resolve_fisher_diagonal(
+            runtime, batches, out_sites,
+            fisher_estimator=fisher_estimator, fisher_max_tokens=fisher_max_tokens, fisher_probes=fisher_probes,
+        )
 
     p = runtime.parameters
     quant = runtime.config.get("quantization") or {}
@@ -2359,7 +2808,8 @@ def allocate_waterfill_mlp_intermediates(
         act_np = np.asarray(act, dtype=np.float64)
         dw_np = np.asarray(dw, dtype=np.float64)
         f_norm = f_out / max(float(np.mean(f_out)), 1e-12)
-        imp = np.mean(act_np ** 2, axis=0) * np.sum(f_norm[:, None] * (dw_np ** 2), axis=0)
+        col_f = np.sum(f_norm[:, None] * (dw_np ** 2), axis=0)
+        imp = _conditional_swiglu_importance(act_np / math.sqrt(max(act_np.shape[0], 1)), col_f, 0.25)
         imp_sorted = np.sort(imp)[::-1]
         imp_sorted /= max(float(imp_sorted.sum()), 1e-12)
         tail = np.zeros(m_full + 1, dtype=np.float64)
@@ -2584,11 +3034,271 @@ def fit_all_clusters(
     })
 
 
+def allocate_waterfill_bandwidth_schedule(
+    runtime: Any,
+    batches: Sequence[Mapping[str, Any]],
+    *,
+    target_bytes_removed: int | None = None,
+    target_bandwidth_ratio: float | None = None,
+    deltanet_layer_indices: Sequence[int] | None = None,
+    mlp_layer_indices: Sequence[int] | None = None,
+    carrier_rank_step: int = 32,
+    carrier_min_rank: int = 32,
+    mlp_rank_step: int = 1024,
+    mlp_min_rank: int = 6144,
+    fisher_max_tokens: int = 16,
+    fisher_estimator: str = "hutchinson",
+    fisher_probes: int = 8,
+    captures: Mapping[str, Any] | None = None,
+    fisher_diagonal: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Unified KKT Pullback-Fisher water-filling priced in actual memory bytes streamed per token.
+
+    Jointly allocates GatedDeltaNet carrier ranks (8 B/scalar fp32 state read+write minus
+    carrier_basis weight read) and SwiGLU MLP intermediate widths (packed weight + scale/bias
+    bytes/scalar) under a single hardware Lagrange multiplier ``mu_bytes`` (distortion per
+    byte/token saved), directly maximizing decode throughput on bandwidth-bound Apple Silicon.
+    """
+    mx = _mx()
+    _rank(carrier_rank_step, 2048, "carrier_rank_step")
+    _rank(carrier_min_rank, 2048, "carrier_min_rank")
+    _rank(mlp_rank_step, 16384, "mlp_rank_step")
+    _rank(mlp_min_rank, 16384, "mlp_min_rank")
+    p = runtime.parameters
+    d_indices = tuple(
+        (i for i, layer in enumerate(runtime.layers) if "deltanet" in layer and f"deltanet.{i}.qkv_weight" in p)
+        if deltanet_layer_indices is None else deltanet_layer_indices
+    )
+    m_indices = tuple(
+        (i for i in range(len(runtime.layers)) if f"mlp.{i}.gate_weight" in p)
+        if mlp_layer_indices is None else mlp_layer_indices
+    )
+    if not d_indices and not m_indices:
+        raise ValueError("bandwidth water-filling requires at least one deltanet or MLP layer")
+
+    d_sites = [s for l in d_indices for s in (f"deltanet.{l}.output", f"deltanet.{l}.q", f"deltanet.{l}.k")]
+    m_out_sites = [f"mlp.{l}.output" for l in m_indices]
+    m_norm_sites = [f"mlp.{l}.normalized" for l in m_indices]
+    fisher_sites = [f"deltanet.{l}.output" for l in d_indices] + [s for l in d_indices for s in (f"deltanet.{l}.q", f"deltanet.{l}.k")] + m_out_sites
+    needed_caps = d_sites + m_out_sites + m_norm_sites
+    if captures is None or any(s not in captures for s in needed_caps):
+        captures = capture_runtime_rows(runtime, batches, needed_caps)
+    if fisher_diagonal is None or any(s not in fisher_diagonal for s in fisher_sites):
+        fisher_diagonal = _resolve_fisher_diagonal(
+            runtime, batches, fisher_sites,
+            fisher_estimator=fisher_estimator, fisher_max_tokens=fisher_max_tokens, fisher_probes=fisher_probes,
+        )
+
+    quant = runtime.config.get("quantization") or {}
+    q_gs, q_bits, q_mode = (int(quant.get("group_size", 64)), int(quant.get("bits", 4)),
+                            str(quant.get("mode", "affine")))
+
+    def dense(key):
+        if key + ".scales" in p:
+            return mx.dequantize(p[key], scales=p[key + ".scales"], biases=p.get(key + ".biases"),
+                                 group_size=q_gs, bits=q_bits, mode=q_mode).astype(mx.float32)
+        return p[key].astype(mx.float32)
+
+    def _dtype_bytes(dt):
+        s = str(dt)
+        if "float32" in s:
+            return 4.0
+        if "float16" in s or "bfloat16" in s:
+            return 2.0
+        return 2.0
+
+    total_exact_bytes = 0
+    carrier_specs = {}
+    for l in d_indices:
+        prefix = f"deltanet.{l}."
+        if prefix + "carrier_basis" in p:
+            raise ValueError("bandwidth water-filling requires unreduced deltanet carriers")
+        dc = runtime.layers[l]["deltanet"]
+        kh, vh = int(dc["key_heads"]), int(dc["value_heads"])
+        kd, vd = int(dc["key_head_dimension"]), int(dc["value_head_dimension"])
+        basis_dt = p.get(prefix + "qkv_weight.scales", p[prefix + "qkv_weight"]).dtype
+        basis_b = _dtype_bytes(basis_dt)
+        # fp32 recurrent state S is both read and written each token: 8 bytes per state scalar.
+        exact_b = int(round(8.0 * vh * vd * kd))
+        total_exact_bytes += exact_b
+
+        y = np.asarray(captures[prefix + "output"].astype(mx.float32), dtype=np.float64)
+        f_out = np.maximum(np.asarray(fisher_diagonal[prefix + "output"].astype(mx.float32), dtype=np.float64), 1e-12)
+        omega = max(float(np.mean(np.sum((y * y) * f_out[None, :], axis=1))), 1e-12)
+
+        q_unit = captures[prefix + "q"].astype(mx.float32).reshape((-1, kh, kd)) * math.sqrt(float(kd))
+        k = captures[prefix + "k"].astype(mx.float32).reshape((-1, kh, kd))
+        fq_unit = mx.maximum(
+            mx.array(fisher_diagonal[prefix + "q"], dtype=mx.float32).reshape((kh, kd)) / float(kd),
+            1e-12,
+        )
+        fk = mx.maximum(mx.array(fisher_diagonal[prefix + "k"], dtype=mx.float32).reshape((kh, kd)), 1e-12)
+        n_rows = float(q_unit.shape[0])
+        head_evs = []
+        for h in range(kh):
+            qh, kh_rows = q_unit[:, h, :], k[:, h, :]
+            cov_q = (qh.T @ qh) / n_rows
+            cov_k = (kh_rows.T @ kh_rows) / n_rows
+            joint_mean = mx.maximum(0.5 * (mx.mean(fq_unit[h]) + mx.mean(fk[h])), 1e-12)
+            wq = fq_unit[h] / joint_mean
+            wk = fk[h] / joint_mean
+            cq_w = cov_q * mx.sqrt(wq)[None, :]
+            ck_w = cov_k * mx.sqrt(wk)[None, :]
+            sum_w = cq_w + ck_w
+            gram = 0.5 * (sum_w @ sum_w.T + cq_w @ cq_w.T + ck_w @ ck_w.T)
+            head_evs.append(mx.linalg.eigvalsh((gram + gram.T) * 0.5, stream=mx.cpu))
+        mx.eval(head_evs)
+        ev_sum = sum(np.maximum(np.asarray(ev, dtype=np.float64)[::-1], 0.0) for ev in head_evs)
+        ev_sum /= max(float(ev_sum.sum()), 1e-12)
+        tail = np.zeros(kd + 1, dtype=np.float64)
+        tail[:kd] = 1.0 - np.concatenate([[0.0], np.cumsum(ev_sum[:-1])])
+        raw_cands = sorted({*(r for r in range(carrier_min_rank, kd + 1, carrier_rank_step) if r <= kd), kd})
+        # Exclude factorizations whose basis read costs >= state read+write saved.
+        cands = [
+            r for r in raw_cands
+            if r == kd or int(round(8.0 * vh * vd * (kd - r) - basis_b * kh * kd * r)) > 0
+        ]
+        carrier_specs[l] = {
+            "omega": omega,
+            "kd": kd,
+            "vh_vd": vh * vd,
+            "kh_kd_b": basis_b * kh * kd,
+            "exact_bytes": exact_b,
+            "tail": tail,
+            "candidates": cands,
+        }
+
+    mlp_specs = {}
+    for l in m_indices:
+        prefix = f"mlp.{l}."
+        gw, uw, dw = (dense(prefix + k) for k in ("gate_weight", "up_weight", "down_weight"))
+        m_full, hidden = int(gw.shape[0]), int(gw.shape[1])
+        if prefix + "gate_weight.scales" in p:
+            sc_b = _dtype_bytes(p[prefix + "gate_weight.scales"].dtype)
+            has_bias = (prefix + "gate_weight.biases") in p
+            bytes_per_scalar = (q_bits / 8.0) + (sc_b * (2.0 if has_bias else 1.0)) / float(q_gs)
+        else:
+            bytes_per_scalar = _dtype_bytes(p[prefix + "gate_weight"].dtype)
+        bytes_per_neuron = 3.0 * hidden * bytes_per_scalar
+        exact_b = int(round(m_full * bytes_per_neuron))
+        total_exact_bytes += exact_b
+
+        x = captures[prefix + "normalized"].astype(mx.float32)
+        y = np.asarray(captures[prefix + "output"].astype(mx.float32), dtype=np.float64)
+        f_out = np.maximum(np.asarray(fisher_diagonal[prefix + "output"].astype(mx.float32), dtype=np.float64), 1e-12)
+        omega = max(float(np.mean(np.sum((y * y) * f_out[None, :], axis=1))), 1e-12)
+
+        g = x @ gw.T
+        u = x @ uw.T
+        act = (g * mx.sigmoid(g)) * u
+        mx.eval(act, dw)
+        act_np = np.asarray(act, dtype=np.float64)
+        dw_np = np.asarray(dw, dtype=np.float64)
+        f_norm = f_out / max(float(np.mean(f_out)), 1e-12)
+        col_f = np.sum(f_norm[:, None] * (dw_np ** 2), axis=0)
+        imp = _conditional_swiglu_importance(act_np / math.sqrt(max(act_np.shape[0], 1)), col_f, 0.25)
+        imp_sorted = np.sort(imp)[::-1]
+        imp_sorted /= max(float(imp_sorted.sum()), 1e-12)
+        tail = np.zeros(m_full + 1, dtype=np.float64)
+        tail[:m_full] = 1.0 - np.concatenate([[0.0], np.cumsum(imp_sorted[:-1])])
+        cands = sorted({*(k for k in range(mlp_min_rank, m_full + 1, mlp_rank_step) if k <= m_full), m_full})
+        mlp_specs[l] = {
+            "omega": omega,
+            "m_full": m_full,
+            "bytes_per_neuron": bytes_per_neuron,
+            "exact_bytes": exact_b,
+            "tail": tail,
+            "candidates": cands,
+        }
+        mx.clear_cache()
+
+    if target_bytes_removed is None:
+        if target_bandwidth_ratio is None:
+            raise ValueError("Specify target_bytes_removed or target_bandwidth_ratio")
+        ratio = float(target_bandwidth_ratio)
+        if not 0.0 < ratio < 1.0:
+            raise ValueError("target_bandwidth_ratio must lie in (0, 1)")
+        target_bytes_removed = int(round(total_exact_bytes * (1.0 - ratio)))
+    else:
+        _rank(target_bytes_removed, 2**31 - 1, "target_bytes_removed")
+
+    def _carrier_saved(s, r):
+        if r == s["kd"]:
+            return 0
+        return int(round(8.0 * s["vh_vd"] * (s["kd"] - r) - s["kh_kd_b"] * r))
+
+    def _mlp_saved(s, k):
+        return int(round(s["bytes_per_neuron"] * (s["m_full"] - k)))
+
+    def evaluate_mu(mu: float):
+        d_alloc, m_alloc = {}, {}
+        total_saved = 0
+        total_dist = 0.0
+        for l in d_indices:
+            s = carrier_specs[l]
+            omega = s["omega"]
+            best_r = min(s["candidates"], key=lambda r: omega * s["tail"][r] - mu * _carrier_saved(s, r))
+            saved = _carrier_saved(s, best_r)
+            dist = omega * s["tail"][best_r]
+            d_alloc[l] = {
+                "carrier_rank": int(best_r),
+                "full_carrier_dimension": int(s["kd"]),
+                "omega": float(omega),
+                "bytes_saved_per_token": int(saved),
+                "fisher_distortion": float(dist),
+            }
+            total_saved += saved
+            total_dist += float(dist)
+        for l in m_indices:
+            s = mlp_specs[l]
+            omega = s["omega"]
+            best_k = min(s["candidates"], key=lambda k: omega * s["tail"][k] - mu * _mlp_saved(s, k))
+            saved = _mlp_saved(s, best_k)
+            dist = omega * s["tail"][best_k]
+            m_alloc[l] = {
+                "intermediate_rank": int(best_k),
+                "full_intermediate_size": int(s["m_full"]),
+                "omega": float(omega),
+                "bytes_saved_per_token": int(saved),
+                "fisher_distortion": float(dist),
+            }
+            total_saved += saved
+            total_dist += float(dist)
+        return total_saved, total_dist, d_alloc, m_alloc
+
+    max_saved, _, _, _ = evaluate_mu(1e9)
+    if target_bytes_removed > max_saved:
+        raise ValueError(f"target_bytes_removed ({target_bytes_removed}) exceeds max achievable ({max_saved})")
+    lo, hi = 0.0, 1e-9
+    while evaluate_mu(hi)[0] < target_bytes_removed:
+        hi *= 2.0
+    for _ in range(64):
+        mid = 0.5 * (lo + hi)
+        if evaluate_mu(mid)[0] < target_bytes_removed:
+            lo = mid
+        else:
+            hi = mid
+    saved, dist, d_alloc, m_alloc = evaluate_mu(hi)
+    return {
+        "kind": "kkt_pullback_fisher_unified_bandwidth_schedule",
+        "total_exact_bytes_per_token": int(total_exact_bytes),
+        "target_bytes_removed_per_token": int(target_bytes_removed),
+        "achieved_bytes_removed_per_token": int(saved),
+        "achieved_bandwidth_ratio": float((total_exact_bytes - saved) / max(total_exact_bytes, 1)),
+        "total_fisher_distortion": float(dist),
+        "lagrange_multiplier_mu_bytes": float(hi),
+        "deltanet_layers": d_alloc,
+        "mlp_layers": m_alloc,
+    }
+
+
 __all__ = [
     "MLXMoments", "MLXFitResult", "weighted_moments", "capture_runtime_rows",
-    "capture_empirical_token_fisher", "capture_parameter_fisher", "anchored_ridge", "fit_reduced_attention",
+    "capture_empirical_token_fisher", "capture_hutchinson_model_fisher", "capture_parameter_fisher",
+    "anchored_ridge", "fit_reduced_attention",
     "fit_chart_attention", "fit_reduced_deltanet", "fit_chart_deltanet", "fit_coalesced_deltanet",
     "fit_deltanet_carrier_basis", "allocate_waterfill_deltanet_carrier_ranks",
-    "fit_bottleneck_swiglu", "allocate_waterfill_mlp_intermediates", "fit_all_clusters",
-    "fit_chart_mlp", "optimize_trajectory", "allocate_waterfill_attention_ranks", "allocate_waterfill_joint_ranks",
+    "fit_bottleneck_swiglu", "allocate_waterfill_mlp_intermediates", "allocate_waterfill_bandwidth_schedule",
+    "fit_all_clusters", "fit_chart_mlp", "optimize_trajectory",
+    "allocate_waterfill_attention_ranks", "allocate_waterfill_joint_ranks",
 ]

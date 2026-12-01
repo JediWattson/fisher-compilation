@@ -234,11 +234,12 @@ def compute_3d_trace(
         fe = np.asarray(-mx.logsumexp(-0.5 * mx.sum(disp ** 2, axis=-1) / (scales[None, :] ** 2 * temp), axis=-1))
         thr = float(p[f"deltanet.{i}.energy_threshold"].astype(mx.float32).item())
         mean_fe = float(np.mean(fe))
+        inside_cnt = int(np.sum(fe <= thr))
         energy_gating[str(i)] = {
             "threshold": round(thr, 4),
             "mean_free_energy": round(mean_fe, 4),
-            "take_supernode": bool(mean_fe <= thr),
-            "inside_count": int(np.sum(fe <= thr)),
+            "take_supernode": bool(2 * inside_cnt >= len(fe)),
+            "inside_count": inside_cnt,
             "free_energy": [round(float(v), 4) for v in fe],
             "token_skip": [bool(float(v) <= thr) for v in fe],
         }

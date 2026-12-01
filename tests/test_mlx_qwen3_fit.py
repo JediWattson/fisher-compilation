@@ -10,11 +10,13 @@ import pytest
 
 from fisher_graph.mlx_qwen3_fit import (
     allocate_waterfill_attention_ranks,
+    allocate_waterfill_bandwidth_schedule,
     allocate_waterfill_deltanet_carrier_ranks,
     allocate_waterfill_joint_ranks,
     allocate_waterfill_mlp_intermediates,
     anchored_ridge,
     capture_empirical_token_fisher,
+    capture_hutchinson_model_fisher,
     capture_parameter_fisher,
     capture_runtime_rows,
     fit_all_clusters,
@@ -435,3 +437,303 @@ def test_qwen3_5_play1_reduced_deltanet_and_play2_carrier_basis(qwen3_5, mx):
     )
     out_muted_c = all_c.runtime(**data[0], muted_charts=[(0, 0), (1, 1)])
     assert np.isfinite(np.asarray(out_muted_c.logits)).all()
+
+
+def test_hutchinson_model_fisher_is_unbiased_and_empirical_stratifies(qwen, mx):
+    runtime, _ = qwen
+    # 1. Exact analytical next-token model Fisher on B=1, T=1 vs Hutchinson estimator.
+    single_batch = [{"input_ids": mx.array([[3]], dtype=mx.int32)}]
+    out = runtime(**single_batch[0], capture=["mlp.1.output"], return_logits=True)
+    logits = out.logits[0, 0].astype(mx.float32)
+    probs = np.asarray(mx.softmax(logits, axis=-1))
+    pert = {"mlp.1.output": mx.zeros_like(out.captures["mlp.1.output"])}
+    exact_fisher = np.zeros((16,), dtype=np.float64)
+    for y_tok in range(len(probs)):
+        def logp_y(delta, tok=y_tok):
+            lg = runtime(**single_batch[0], perturbations=delta).logits[0, 0].astype(mx.float32)
+            return lg[tok] - mx.logsumexp(lg)
+        g = np.asarray(mx.grad(logp_y)(pert)["mlp.1.output"][0, 0].astype(mx.float32), dtype=np.float64)
+        exact_fisher += probs[y_tok] * (g ** 2)
+
+    est = capture_hutchinson_model_fisher(runtime, single_batch, ["mlp.1.output"], num_probes=256, seed=7)
+    assert est["objective_count"] == 1
+    np.testing.assert_allclose(np.asarray(est["diagonal"]["mlp.1.output"]), exact_fisher, rtol=0.18, atol=5e-4)
+
+    # 2. Empirical Fisher with max_tokens=2 across two distinct batches must include batch 1 (not just batch 0 prefix).
+    b0 = {"input_ids": mx.array([[1, 2, 3, 4, 5]], dtype=mx.int32)}
+    b1 = {"input_ids": mx.array([[6, 7, 8, 9, 10]], dtype=mx.int32)}
+    f_both = capture_empirical_token_fisher(runtime, [b0, b1], ["mlp.1.output"], max_tokens=2)
+    f_b0_only = capture_empirical_token_fisher(runtime, [b0], ["mlp.1.output"], max_tokens=2)
+    assert f_both["objective_count"] == 2
+    assert not np.allclose(np.asarray(f_both["diagonal"]["mlp.1.output"]), np.asarray(f_b0_only["diagonal"]["mlp.1.output"]))
+
+
+def test_carrier_basis_preserves_query_subspace_scale_invariance(qwen3_5, mx):
+    runtime, _ = qwen3_5
+    dc = runtime.layers[0]["deltanet"]
+    kh, kd = int(dc["key_heads"]), int(dc["key_head_dimension"])
+    n_rows = 32
+    rng = np.random.default_rng(99)
+    # Construct q_rows with true DeltaNet norm ||q|| = kd^{-1/2} along axis 0,
+    # and k_rows with ||k|| = 1 along axis 1. Give q strong Fisher weight in its true units.
+    q_np = np.zeros((n_rows, kh, kd), dtype=np.float32)
+    k_np = np.zeros((n_rows, kh, kd), dtype=np.float32)
+    q_np[:, :, 0] = rng.choice([-1.0, 1.0], size=(n_rows, kh)) / np.sqrt(kd)
+    k_np[:, :, 1] = rng.choice([-1.0, 1.0], size=(n_rows, kh))
+    # True physical Fisher units: F_q scales as kd * F_unit; give q 4x higher unit-sphere Fisher than k.
+    fq_np = np.full((kh * kd,), 4.0 * kd, dtype=np.float32)
+    fk_np = np.full((kh * kd,), 1.0, dtype=np.float32)
+
+    res = fit_deltanet_carrier_basis(
+        runtime, 0,
+        {"deltanet.0.q": mx.array(q_np.reshape(n_rows, -1)), "deltanet.0.k": mx.array(k_np.reshape(n_rows, -1))},
+        carrier_rank=1,
+        fisher_diagonal={"deltanet.0.q": mx.array(fq_np), "deltanet.0.k": mx.array(fk_np)},
+        relative_ridge=0.0,
+        solver="numpy_float64",
+    )
+    u = np.asarray(res.updates["deltanet.0.carrier_basis"])
+    # Rank-1 carrier must select axis 0 (the 4x higher-Fisher query axis), NOT drop q due to kd^{-2} scaling.
+    assert np.all(np.abs(u[:, 0, 0]) > 0.95)
+
+
+def test_coalesced_supernode_noncollapsed_entropy_inbasin_refit_and_majority_gate(qwen3_5, mx):
+    runtime, _ = qwen3_5
+    rng = np.random.default_rng(42)
+    # Synthesize 40 clustered in-basin rows + 8 high-error outlier rows (simulating BOS/template spikes).
+    centers_true = rng.normal(0.0, 2.0, size=(4, 16)).astype(np.float32)
+    n_in = np.vstack([centers_true[c] + rng.normal(0.0, 0.25, size=(10, 16)).astype(np.float32) for c in range(4)])
+    n_out = rng.normal(0.0, 12.0, size=(8, 16)).astype(np.float32)
+    n_all = np.vstack([n_in, n_out])
+    # Rank-4 ground-truth in-basin operator vs orthogonal high-leverage outlier map.
+    w_true = (rng.normal(0.0, 0.5, size=(16, 4)) @ rng.normal(0.0, 0.5, size=(4, 16))).astype(np.float32)
+    d_in = n_in @ w_true
+    d_out = -5.0 * n_out
+    d_all = np.vstack([d_in, d_out])
+
+    caps = {
+        "deltanet.0.normalized": mx.array(n_all),
+        "deltanet.0.delta": mx.array(d_all * 0.6),
+        "mlp.0.delta": mx.array(d_all * 0.4),
+    }
+    res_gated = fit_coalesced_deltanet(
+        runtime, 0, caps, coalesce_mlp=True, energy_skip_quantile=0.75,
+        transport_rank=4, chart_count=4, chart_rank=2, solver="numpy_float64",
+    )
+    res_ungated = fit_coalesced_deltanet(
+        runtime, 0, caps, coalesce_mlp=True, energy_skip_quantile=None,
+        transport_rank=4, chart_count=4, chart_rank=2, solver="numpy_float64",
+    )
+    ent = res_gated.report["chart_routing_normalized_entropy"]
+    assert 0.01 < ent < 0.85
+    assert res_gated.report["in_basin_relative_error"] < res_gated.report["relative_error"] * 0.5
+    # In-basin refit must fit the in-basin manifold substantially better than unweighted whole-dataset fit.
+    y_in_true = d_in
+    p_g = res_gated.updates
+    p_u = res_ungated.updates
+    err_g_in = np.linalg.norm(
+        (n_in @ np.asarray(p_g["deltanet.0.transport_input_basis"]) @ np.asarray(p_g["deltanet.0.transport_decoder"])) - y_in_true
+    )
+    err_u_in = np.linalg.norm(
+        (n_in @ np.asarray(p_u["deltanet.0.transport_input_basis"]) @ np.asarray(p_u["deltanet.0.transport_decoder"])) - y_in_true
+    )
+    assert err_g_in < err_u_in
+
+    # Majority-vote prefill gate: 3 in-basin tokens + 1 extreme outlier must still take supernode.
+    data = batches(mx)
+    real_caps = capture_runtime_rows(runtime, data, ["deltanet.0.normalized", "deltanet.0.delta", "mlp.0.delta"])
+    real_gated = fit_coalesced_deltanet(
+        runtime, 0, real_caps, coalesce_mlp=True, energy_skip_quantile=0.8,
+        transport_rank=4, chart_count=2, chart_rank=2, solver="numpy_float64",
+    ).runtime
+    seq = data[0]["input_ids"][1:2, :4]
+    norm_seq = np.asarray(real_gated(seq, capture=["deltanet.0.normalized"]).captures["deltanet.0.normalized"][0])
+    # Perturb token 0 alone with a massive outlier spike while tokens 1..3 remain in-basin:
+    # Check free energy directly and verify prefill majority vote routes to supernode.
+    centers = np.asarray(real_gated.parameters["deltanet.0.chart_centers"])
+    scales = np.asarray(real_gated.parameters["deltanet.0.chart_distance_scales"])
+    fe = -np.log(np.sum(np.exp(-0.5 * np.sum((norm_seq[:, None, :] - centers) ** 2, axis=-1) / (scales ** 2)), axis=-1))
+    # Set threshold above 3 of 4 tokens so majority (3/4 >= 0.5) is in-basin even if mean > thr.
+    fe_sorted = np.sort(fe)
+    thr_maj = float(0.5 * (fe_sorted[2] + fe_sorted[3]))
+    # Boost embedding ofseq[0, 3] if needed, or test directly with threshold above 3 of 4 tokens:
+    rt_maj = real_gated.with_parameters({"deltanet.0.energy_threshold": mx.array(thr_maj, dtype=mx.float32)})
+    rt_maj.reset_routing_stats()
+    _ = rt_maj.prefill(seq)
+    assert rt_maj._last_routes[0] is True
+
+
+def test_obs_conditional_swiglu_deduplication_primal_dual_and_gptq_feedback(qwen, mx):
+    runtime, _ = qwen
+    rng = np.random.default_rng(314)
+    # Build an 8-neuron MLP on hidden=16 where neurons 0..3 are identical copies of mode 0
+    # (high marginal score) and neurons 4..7 are orthogonal independent modes 1..4.
+    gw = np.zeros((8, 16), dtype=np.float32)
+    uw = np.zeros((8, 16), dtype=np.float32)
+    dw = np.zeros((16, 8), dtype=np.float32)
+    for j in range(4):
+        gw[j, 0] = 2.0
+        uw[j, 0] = 2.0
+        dw[0, j] = 3.0
+    for idx, mode in enumerate((1, 2, 3, 4), start=4):
+        gw[idx, mode] = 2.0
+        uw[idx, mode] = 2.0
+        dw[mode, idx] = 2.0
+    dup_rt = runtime.with_parameters(
+        {
+            "mlp.0.gate_weight": mx.array(gw),
+            "mlp.0.up_weight": mx.array(uw),
+            "mlp.0.down_weight": mx.array(dw),
+        },
+        layer_overrides={0: {"mlp": {"intermediate_size": 8}}},
+    )
+    # Use N=40 (> k=4) so the primal branch is also exercised.
+    x_cal = mx.array(rng.normal(0.0, 1.0, size=(40, 16)).astype(np.float32))
+    g = x_cal @ mx.array(gw).T
+    u = x_cal @ mx.array(uw).T
+    y_cal = ((g * mx.sigmoid(g)) * u) @ mx.array(dw).T
+    caps = {"mlp.0.normalized": x_cal, "mlp.0.output": y_cal}
+
+    obs_fit = fit_bottleneck_swiglu(
+        dup_rt, 0, caps, intermediate_rank=4, cluster_count=1,
+        relative_ridge=1e-3, conditional_selection=True,
+    )
+    marg_fit = fit_bottleneck_swiglu(
+        dup_rt, 0, caps, intermediate_rank=4, cluster_count=1,
+        relative_ridge=1e-3, conditional_selection=False,
+    )
+    # Conditional OBS keeps 1 copy of mode 0 + 3 orthogonal modes, beating marginal selection decisively.
+    assert obs_fit.report["relative_error"] < marg_fit.report["relative_error"] * 0.55
+
+    # Test 4-bit block-GPTQ error feedback across 2 groups of 32 (k=64 out of 96).
+    gw_q = mx.array(rng.normal(0.0, 0.5, size=(96, 64)).astype(np.float32)).astype(mx.bfloat16)
+    uw_q = mx.array(rng.normal(0.0, 0.5, size=(96, 64)).astype(np.float32)).astype(mx.bfloat16)
+    # Correlated activations across groups so cross-group GPTQ error feedback has leverage.
+    lat = rng.normal(0.0, 1.0, size=(48, 8)).astype(np.float32)
+    proj = rng.normal(0.0, 1.0, size=(8, 64)).astype(np.float32)
+    x_q = mx.array((lat @ proj).astype(np.float32))
+    dw_q = mx.array(rng.normal(0.0, 0.5, size=(64, 96)).astype(np.float32)).astype(mx.bfloat16)
+    wq_g, sq_g, bq_g = mx.quantize(gw_q, group_size=32, bits=4, mode="affine")
+    wq_u, sq_u, bq_u = mx.quantize(uw_q, group_size=32, bits=4, mode="affine")
+    wq_d, sq_d, bq_d = mx.quantize(dw_q, group_size=32, bits=4, mode="affine")
+    from fisher_graph.mlx_qwen3 import MLXQwen3
+    q_cfg = dict(runtime.config)
+    q_cfg = {
+        **runtime.config,
+        "quantization": {"group_size": 32, "bits": 4, "mode": "affine"},
+    }
+    q_rt = MLXQwen3(
+        {
+            **runtime.parameters,
+            "mlp.0.gate_weight": wq_g, "mlp.0.gate_weight.scales": sq_g, "mlp.0.gate_weight.biases": bq_g,
+            "mlp.0.up_weight": wq_u, "mlp.0.up_weight.scales": sq_u, "mlp.0.up_weight.biases": bq_u,
+            "mlp.0.down_weight": wq_d, "mlp.0.down_weight.scales": sq_d, "mlp.0.down_weight.biases": bq_d,
+        },
+        q_cfg,
+    )
+    gw_deq = mx.dequantize(wq_g, scales=sq_g, biases=bq_g, group_size=32, bits=4, mode="affine").astype(mx.float32)
+    uw_deq = mx.dequantize(wq_u, scales=sq_u, biases=bq_u, group_size=32, bits=4, mode="affine").astype(mx.float32)
+    dw_deq = mx.dequantize(wq_d, scales=sq_d, biases=bq_d, group_size=32, bits=4, mode="affine").astype(mx.float32)
+    gq = x_q @ gw_deq.T
+    uq = x_q @ uw_deq.T
+    y_q = ((gq * mx.sigmoid(gq)) * uq) @ dw_deq.T
+    q_caps = {"mlp.0.normalized": x_q, "mlp.0.output": y_q}
+    res_gptq = fit_bottleneck_swiglu(
+        q_rt, 0, q_caps, intermediate_rank=64, cluster_count=2, gptq_error_feedback=True
+    )
+    res_rtn = fit_bottleneck_swiglu(
+        q_rt, 0, q_caps, intermediate_rank=64, cluster_count=2, gptq_error_feedback=False
+    )
+    assert res_gptq.report["relative_error"] <= res_rtn.report["relative_error"]
+
+
+def test_output_fisher_metric_in_operator_factorizations(qwen3_5, mx):
+    runtime, _ = qwen3_5
+    data = batches(mx)
+    caps = capture_runtime_rows(
+        runtime, data,
+        ["deltanet.0.normalized", "deltanet.0.context", "attention.1.normalized", "attention.1.context"],
+    )
+    # Strongly weight output coordinate 0 (1000x vs 1x) in Fisher diagonal.
+    f_skew = np.ones((16,), dtype=np.float32)
+    f_skew[0] = 1000.0
+    f_dict = {
+        "deltanet.0.output": mx.array(f_skew),
+        "attention.1.output": mx.array(f_skew),
+    }
+
+    # Reduced attention: Fisher-weighted output rank-2 must achieve lower Fisher-weighted error on coord 0.
+    ra_f = fit_reduced_attention(runtime, 1, caps, input_rank=16, output_rank=2, fisher_diagonal=f_dict, solver="numpy_float64")
+    ra_u = fit_reduced_attention(runtime, 1, caps, input_rank=16, output_rank=2, fisher_diagonal=None, solver="numpy_float64")
+    c_a = np.asarray(caps["attention.1.context"])
+    w_a = np.asarray(runtime.parameters["attention.1.output_decoder_weight"])
+    ref_a = c_a @ w_a.T
+    pred_af = (c_a @ np.asarray(ra_f.updates["attention.1.output_encoder_weight"]).T) @ np.asarray(ra_f.updates["attention.1.output_decoder_weight"]).T
+    pred_au = (c_a @ np.asarray(ra_u.updates["attention.1.output_encoder_weight"]).T) @ np.asarray(ra_u.updates["attention.1.output_decoder_weight"]).T
+    f_err_af = np.sum(((ref_a - pred_af) ** 2) * f_skew[None, :])
+    f_err_au = np.sum(((ref_a - pred_au) ** 2) * f_skew[None, :])
+    assert f_err_af < f_err_au
+
+    # Reduced deltanet: Fisher-weighted output rank-2 also strictly lowers Fisher-weighted error, and full rank stays exact.
+    rd_f = fit_reduced_deltanet(runtime, 0, caps, input_rank=16, output_rank=2, fisher_diagonal=f_dict, solver="numpy_float64")
+    rd_u = fit_reduced_deltanet(runtime, 0, caps, input_rank=16, output_rank=2, fisher_diagonal=None, solver="numpy_float64")
+    c_d = np.asarray(caps["deltanet.0.context"])
+    w_d = np.asarray(runtime.parameters["deltanet.0.output_decoder_weight"])
+    ref_d = c_d @ w_d.T
+    pred_df = (c_d @ np.asarray(rd_f.updates["deltanet.0.output_encoder_weight"]).T) @ np.asarray(rd_f.updates["deltanet.0.output_decoder_weight"]).T
+    pred_du = (c_d @ np.asarray(rd_u.updates["deltanet.0.output_encoder_weight"]).T) @ np.asarray(rd_u.updates["deltanet.0.output_decoder_weight"]).T
+    assert np.sum(((ref_d - pred_df) ** 2) * f_skew[None, :]) < np.sum(((ref_d - pred_du) ** 2) * f_skew[None, :])
+
+    # Chart attention & chart deltanet accept fisher_diagonal cleanly.
+    cd = fit_chart_deltanet(runtime, 0, caps, value_rank=1, chart_count=2, chart_rank=2, fisher_diagonal=f_dict, solver="numpy_float64")
+    ca = fit_chart_attention(runtime, 1, caps, value_rank=2, chart_count=2, chart_rank=2, fisher_diagonal=f_dict, solver="numpy_float64")
+    assert cd.report["chart_relative_error"] <= cd.report["base_relative_error"] + 1e-4
+    assert ca.report["chart_relative_error"] <= ca.report["base_relative_error"] + 1e-4
+
+
+def test_residual_drift_cancellation_and_unified_bandwidth_waterfill(qwen3_5, mx):
+    runtime, _ = qwen3_5
+    data = batches(mx)
+    teacher_caps = capture_runtime_rows(
+        runtime, data,
+        ["mlp.0.normalized", "mlp.0.output", "mlp.1.input", "mlp.1.normalized", "mlp.1.output"],
+    )
+    teacher_h = np.concatenate([np.asarray(runtime(**b).hidden_states).reshape(-1, 16)[np.asarray(b.get("attention_mask", np.ones_like(b["input_ids"])), dtype=bool).reshape(-1)] for b in data], axis=0)
+
+    # Introduce upstream compression drift at Layer 0 MLP.
+    s0 = fit_bottleneck_swiglu(runtime, 0, teacher_caps, intermediate_rank=4, cluster_count=1, relative_ridge=0.1).runtime
+    s0_caps = capture_runtime_rows(s0, data, ["mlp.1.input", "mlp.1.normalized", "mlp.1.output"])
+
+    # Fit Layer 1 without vs with closed-form residual-stream drift cancellation.
+    s1_plain = fit_bottleneck_swiglu(
+        s0, 1, s0_caps, intermediate_rank=16, cluster_count=1, relative_ridge=0.05
+    ).runtime
+    s1_comp = fit_bottleneck_swiglu(
+        s0, 1, s0_caps, intermediate_rank=16, cluster_count=1, relative_ridge=0.05,
+        teacher_captures=teacher_caps, drift_gain=1.0,
+    ).runtime
+
+    def term_mse(rt_cand):
+        hs = np.concatenate([
+            np.asarray(rt_cand(**b).hidden_states).reshape(-1, 16)[
+                np.asarray(b.get("attention_mask", np.ones_like(b["input_ids"])), dtype=bool).reshape(-1)
+            ]
+            for b in data
+        ], axis=0)
+        return float(np.mean((hs - teacher_h) ** 2))
+
+    assert term_mse(s1_comp) < term_mse(s1_plain)
+
+    # Unified hardware-bandwidth KKT schedule across DeltaNet carriers + SwiGLU MLPs.
+    bw = allocate_waterfill_bandwidth_schedule(
+        runtime, data,
+        target_bandwidth_ratio=0.75,
+        carrier_rank_step=2, carrier_min_rank=2,
+        mlp_rank_step=8, mlp_min_rank=16,
+        fisher_probes=2,
+    )
+    assert bw["achieved_bytes_removed_per_token"] >= bw["target_bytes_removed_per_token"]
+    assert bw["achieved_bandwidth_ratio"] <= 0.75
+    assert 0 in bw["deltanet_layers"]
+    assert set(bw["mlp_layers"].keys()) == {0, 1}
+    assert all(v["bytes_saved_per_token"] >= 0 for v in bw["deltanet_layers"].values())

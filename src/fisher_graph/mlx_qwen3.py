@@ -791,8 +791,8 @@ class MLXQwen3:
                         counts[0] += n_super
                         counts[1] += int(b * t) - n_super
                     else:
-                        mean_fe = float(mx.mean(free_energy).item())
-                        take_supernode = mean_fe <= thr
+                        n_super = int(mx.sum(free_energy <= thr).item())
+                        take_supernode = 2 * n_super >= int(b * t)
                         if cache is None:
                             self._last_routes[i] = take_supernode
                         counts = self._routing_stats.setdefault(i, [0, 0])
