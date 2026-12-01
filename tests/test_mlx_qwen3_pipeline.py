@@ -233,6 +233,292 @@ def test_speculative_decode_parity(tmp_path, monkeypatch):
 
     padded = base_rt._pad_cache(out.cache, 32)
     assert padded.fixed_capacity is True
+    assert padded.length == out.cache.length
     dense = _dense_cache(padded)
     assert dense.fixed_capacity is False
     assert dense.attention_mask.shape[1] == out.cache.length
+
+
+def _tiny_qwen3_5_hybrid(seed=512, key_head_dim=32):
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    tokenizers = pytest.importorskip("tokenizers")
+    from fisher_graph.mlx_qwen3 import MLXQwen3
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        config = transformers.Qwen3_5TextConfig(
+            vocab_size=32, hidden_size=16, intermediate_size=32,
+            num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+            head_dim=16, partial_rotary_factor=0.5,
+            linear_num_key_heads=2, linear_num_value_heads=4,
+            linear_key_head_dim=key_head_dim, linear_value_head_dim=4,
+            linear_conv_kernel_dim=4, full_attention_interval=2,
+            max_position_embeddings=512, tie_word_embeddings=True,
+            attention_dropout=0.0,
+        )
+        config._attn_implementation = "eager"
+        model = transformers.Qwen3_5ForCausalLM(config).eval().requires_grad_(False)
+    runtime = MLXQwen3.from_hf(model)
+    vocab = {"[PAD]": 0, "[UNK]": 1, "[EOS]": 2, **{f"word{i}": i for i in range(3, 32)}}
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab=vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=backend, pad_token="[PAD]", unk_token="[UNK]", eos_token="[EOS]",
+    )
+    return runtime, tokenizer
+
+
+def test_compiled_decode_hidden_states_capacity_bucketing_and_fallback(monkeypatch):
+    monkeypatch.setenv("MLX_ENABLE_TF32", "0")
+    from fisher_graph.mlx_executor import mlx_metal_is_usable
+    if not mlx_metal_is_usable():
+        pytest.skip("MLX/Metal is unavailable")
+    import mlx.core as mx
+    import numpy as np
+    from fisher_graph.mlx_qwen3 import _next_capacity
+
+    assert _next_capacity(10) == 256
+    assert _next_capacity(140) == 256
+    assert _next_capacity(253) == 256
+    assert _next_capacity(254) == 512
+    assert _next_capacity(260) == 512
+
+    rt, _ = _tiny_qwen3_5_hybrid(seed=611)
+    eager_rt, _ = _tiny_qwen3_5_hybrid(seed=611)
+
+    prompt = mx.array([[3, 4, 5, 6]], dtype=mx.int32)
+    out = rt.prefill(prompt)
+    e_out = eager_rt.prefill(prompt)
+    for step_idx, tok in enumerate((7, 8, 9, 10)):
+        tok_arr = mx.array([[tok]], dtype=mx.int32)
+        out = rt.decode(tok_arr, out.cache)
+        e_out = eager_rt(tok_arr, cache=e_out.cache)
+        assert out.cache.length == 4 + step_idx + 1
+        np.testing.assert_allclose(np.asarray(out.logits), np.asarray(e_out.logits), rtol=2e-4, atol=2e-4)
+        np.testing.assert_allclose(
+            np.asarray(out.hidden_states), np.asarray(e_out.hidden_states), rtol=2e-4, atol=2e-4
+        )
+        assert out.hidden_states.shape == e_out.hidden_states.shape
+    assert out.cache.fixed_capacity is True
+    assert out.cache.attention_mask.shape[1] == 256
+
+    # Exception in compiled step must restore orig_cache and match eager decode without RoPE corruption.
+    fail_rt, _ = _tiny_qwen3_5_hybrid(seed=611)
+    f_out = fail_rt.prefill(prompt)
+    f_out = fail_rt.decode(mx.array([[7]], dtype=mx.int32), f_out.cache)  # warm _fast_cache
+    assert () in fail_rt._warmed_routes
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated compile failure")
+
+    monkeypatch.setattr(fail_rt, "_ensure_decode_step", lambda: boom)
+    e2 = eager_rt.prefill(prompt)
+    e2 = eager_rt(mx.array([[7]], dtype=mx.int32), cache=e2.cache)
+    f_out = fail_rt.decode(mx.array([[8]], dtype=mx.int32), f_out.cache)
+    e2 = eager_rt(mx.array([[8]], dtype=mx.int32), cache=e2.cache)
+    assert fail_rt._decode_step_failed is True
+    assert f_out.cache.fixed_capacity is False
+    np.testing.assert_allclose(np.asarray(f_out.logits), np.asarray(e2.logits), rtol=2e-4, atol=2e-4)
+
+
+def test_multiturn_energy_gate_routes_unfreeze_and_per_tok_super_conv_parity(monkeypatch):
+    monkeypatch.setenv("MLX_ENABLE_TF32", "0")
+    from fisher_graph.mlx_executor import mlx_metal_is_usable
+    if not mlx_metal_is_usable():
+        pytest.skip("MLX/Metal is unavailable")
+    import mlx.core as mx
+    import numpy as np
+    from fisher_graph.mlx_qwen3_fit import capture_runtime_rows, fit_coalesced_deltanet
+    from fisher_graph.mlx_qwen3_pipeline import _rollback_cache
+
+    base_rt, _ = _tiny_qwen3_5_hybrid(seed=713, key_head_dim=8)
+    cal_batches = [
+        {"input_ids": mx.array([[3, 4, 5, 6, 7, 8]], dtype=mx.int32)},
+        {"input_ids": mx.array([[9, 10, 11, 12, 13, 14]], dtype=mx.int32)},
+    ]
+    coal_rows = capture_runtime_rows(
+        base_rt, cal_batches, ["deltanet.0.normalized", "deltanet.0.delta", "mlp.0.delta"]
+    )
+    dyn = fit_coalesced_deltanet(
+        base_rt, 0, coal_rows, coalesce_mlp=True, energy_skip_quantile=0.5,
+        transport_rank=4, chart_count=2, chart_rank=2, solver="numpy_float64",
+    ).runtime
+
+    # Measure per-token free energy at layer 0 to pick guaranteed in-basin vs out-of-basin tokens.
+    all_toks = mx.array([list(range(3, 25))], dtype=mx.int32)
+    caps = dyn(all_toks, capture=["deltanet.0.normalized"]).captures["deltanet.0.normalized"][0]
+    centers = dyn.parameters["deltanet.0.chart_centers"]
+    scales = dyn.parameters["deltanet.0.chart_distance_scales"]
+    temp = dyn.layers[0]["deltanet"].get("temperature", 1.0)
+    fe = np.asarray(-mx.logsumexp(-0.5 * mx.sum((caps[:, None, :] - centers) ** 2, axis=-1) / (scales ** 2 * temp), axis=-1))
+    in_tok = int(3 + np.argmin(fe))
+    out_tok = int(3 + np.argmax(fe))
+    mid_thr = float(0.5 * (fe.min() + fe.max()))
+    dyn = dyn.with_parameters({"deltanet.0.energy_threshold": mx.array(mid_thr, dtype=mx.float32)})
+
+    # 1. Multi-turn prefill must unfreeze routes and select distinct compiled decode graphs.
+    p_in = mx.array([[in_tok, in_tok]], dtype=mx.int32)
+    p_out = mx.array([[out_tok, out_tok]], dtype=mx.int32)
+    dyn.reset_routing_stats()
+    o1 = dyn.prefill(p_in)
+    o1 = dyn.decode(mx.array([[in_tok]], dtype=mx.int32), o1.cache)  # warm
+    o1 = dyn.decode(mx.array([[in_tok]], dtype=mx.int32), o1.cache)  # compiled with {0: True}
+    assert dyn._frozen_routes == {0: True}
+    assert ((0, True),) in dyn._decode_steps
+
+    # Turn 2 with out-of-basin prompt must NOT remain stuck on {0: True}.
+    o2 = dyn.prefill(p_out)
+    assert dyn._frozen_routes is None
+    o2 = dyn.decode(mx.array([[out_tok]], dtype=mx.int32), o2.cache)  # warm {0: False}
+    o2 = dyn.decode(mx.array([[out_tok]], dtype=mx.int32), o2.cache)  # compiled with {0: False}
+    assert dyn._frozen_routes == {0: False}
+    assert ((0, False),) in dyn._decode_steps
+    assert len(dyn._decode_steps) == 2
+
+    # Turn 3 back to in-basin prompt reuses the existing compiled graph immediately.
+    o3 = dyn.prefill(p_in)
+    o3 = dyn.decode(mx.array([[in_tok]], dtype=mx.int32), o3.cache)
+    assert dyn._frozen_routes == {0: True}
+    assert o3.cache.fixed_capacity is True
+    assert len(dyn._decode_steps) == 2
+
+    # 2. per_tok_super under capture_kv_states=True must match sequential t=1 conv/rec/output semantics.
+    dyn.reset_routing_stats()
+    prefix = mx.array([[out_tok, out_tok]], dtype=mx.int32)
+    seq_out = dyn.prefill(prefix)
+    mixed = [out_tok, in_tok, out_tok, in_tok, out_tok]
+
+    # Sequential t=1 reference (eager, unfrozen dynamic gate).
+    seq_logits = []
+    seq_caches = []
+    cur_cache = seq_out.cache
+    for tok in mixed:
+        step_out = dyn(mx.array([[tok]], dtype=mx.int32), cache=cur_cache)
+        seq_logits.append(np.asarray(step_out.logits[0, 0]))
+        seq_caches.append(step_out.cache)
+        cur_cache = step_out.cache
+
+    # Single multi-token verify pass with capture_kv_states=True (unfrozen -> per_tok_super).
+    dyn._frozen_routes = None
+    verify = dyn(mx.array([mixed], dtype=mx.int32), cache=seq_out.cache, capture_kv_states=True)
+    v_logits = np.asarray(verify.logits[0])
+    for idx in range(len(mixed)):
+        np.testing.assert_allclose(v_logits[idx], seq_logits[idx], rtol=2e-4, atol=2e-4)
+        rolled = _rollback_cache(verify, seq_out.cache.length + idx + 1, idx)
+        np.testing.assert_allclose(
+            np.asarray(rolled.key_values[0][0]), np.asarray(seq_caches[idx].key_values[0][0]),
+            rtol=2e-4, atol=2e-4,
+        )
+        np.testing.assert_allclose(
+            np.asarray(rolled.key_values[0][1]), np.asarray(seq_caches[idx].key_values[0][1]),
+            rtol=2e-4, atol=2e-4,
+        )
+        # Continue one step after rollback and verify exact parity.
+        cont_v = dyn(mx.array([[out_tok]], dtype=mx.int32), cache=rolled)
+        cont_s = dyn(mx.array([[out_tok]], dtype=mx.int32), cache=seq_caches[idx])
+        np.testing.assert_allclose(
+            np.asarray(cont_v.logits), np.asarray(cont_s.logits), rtol=2e-4, atol=2e-4
+        )
+
+
+def test_deltanet_speculative_decode_parity_bounds_and_sampling(monkeypatch):
+    monkeypatch.setenv("MLX_ENABLE_TF32", "0")
+    from fisher_graph.mlx_executor import mlx_metal_is_usable
+    if not mlx_metal_is_usable():
+        pytest.skip("MLX/Metal is unavailable")
+    import numpy as np
+    from fisher_graph.mlx_qwen3_pipeline import _greedy_continuation
+
+    spec_rt, tokenizer = _tiny_qwen3_5_hybrid(seed=823, key_head_dim=32)
+    base_rt, _ = _tiny_qwen3_5_hybrid(seed=823, key_head_dim=32)
+    prompt_ids = tokenizer("word3 word4 word3 word4 word5 word3 word4", add_special_tokens=True).input_ids
+
+    # 1. Greedy parity on hybrid DeltaNet (fused Metal kernel) + Attention.
+    emitted_chunks = []
+    text_s, spec_ids, _, _ = _greedy_continuation(
+        spec_rt, tokenizer, prompt_ids, max_new_tokens=10, ignore_eos=True,
+        spec_draft=4, emit=emitted_chunks.append,
+    )
+    text_b, base_ids, _, _ = _greedy_continuation(
+        base_rt, tokenizer, prompt_ids, max_new_tokens=10, ignore_eos=True,
+    )
+    assert spec_ids == base_ids
+    assert len(spec_ids) == 10
+    assert "".join(emitted_chunks) == text_s == text_b
+    assert spec_rt.spec_stats["rounds"] >= 1
+    assert base_rt.spec_stats is None
+
+    # 2. max_new_tokens=1 must not run any wasted decode/verify passes.
+    decode_calls = []
+    orig_decode = spec_rt.decode
+    monkeypatch.setattr(spec_rt, "decode", lambda *a, **kw: (decode_calls.append(1), orig_decode(*a, **kw))[1])
+    _, one_ids, _, _ = _greedy_continuation(
+        spec_rt, tokenizer, prompt_ids, max_new_tokens=1, ignore_eos=True, spec_draft=4
+    )
+    assert len(one_ids) == 1
+    assert decode_calls == []
+    assert spec_rt.spec_stats == {"rounds": 0, "proposed": 0, "accepted": 0, "fallback": 0}
+    monkeypatch.setattr(spec_rt, "decode", orig_decode)
+
+    # 3. Sampling mode (temperature > 0) must actually execute speculative verify rounds.
+    np.random.seed(1234)
+    # Prompt containing repeated bigrams around the model's greedy continuation guarantees n-gram hits.
+    samp_prompt = prompt_ids + base_ids[:4] + base_ids[:4]
+    emitted_samp = []
+    text_samp, samp_ids, _, _ = _greedy_continuation(
+        spec_rt, tokenizer, samp_prompt, max_new_tokens=12, ignore_eos=True,
+        temperature=0.25, top_p=0.9, repetition_penalty=1.0,
+        spec_draft=4, emit=emitted_samp.append,
+    )
+    assert len(samp_ids) == 12
+    assert "".join(emitted_samp) == text_samp
+    assert spec_rt.spec_stats is not None
+    assert spec_rt.spec_stats["rounds"] >= 1
+    assert spec_rt.spec_stats["proposed"] >= 1
+
+    # 4. Subsequent non-spec run clears stale spec_stats.
+    _, _, _, _ = _greedy_continuation(
+        spec_rt, tokenizer, prompt_ids, max_new_tokens=3, ignore_eos=True, spec_draft=0
+    )
+    assert spec_rt.spec_stats is None
+
+    # 5. Metal GDN snapshot kernel + compiled fixed-capacity verify & zero-copy rollback parity.
+    import mlx.core as mx
+    from fisher_graph.mlx_qwen3_pipeline import _rollback_cache
+
+    v_rt, _ = _tiny_qwen3_5_hybrid(seed=823, key_head_dim=32)
+    ref_rt, _ = _tiny_qwen3_5_hybrid(seed=823, key_head_dim=32)
+    p_arr = mx.array([prompt_ids], dtype=mx.int32)
+    o_v = v_rt.prefill(p_arr)
+    o_r = ref_rt.prefill(p_arr)
+    # Warm verify once, then run compiled fixed-capacity verify on 5 tokens.
+    o_v = v_rt.verify(mx.array([[5, 6]], dtype=mx.int32), o_v.cache)
+    o_v = _rollback_cache(o_v, len(prompt_ids), 0)
+    # Re-prefill cleanly so cache starts at prompt_ids with _verify_steps warmed.
+    o_v = v_rt.prefill(p_arr)
+    cands = [5, 6, 7, 8, 9]
+    ver = v_rt.verify(mx.array([cands], dtype=mx.int32), o_v.cache)
+    assert v_rt._verify_step_failed is False
+    assert ver.cache.fixed_capacity is True
+    assert ver.cache.length == len(prompt_ids) + len(cands)
+    assert ver.kv_states[0][0].shape[0] == len(cands)
+    assert ver.kv_states[0][1].shape[0] == len(cands)
+
+    # Sequential eager reference for every prefix 0..len(cands)-1.
+    cur_r = o_r.cache
+    for idx, tok in enumerate(cands):
+        step_r = ref_rt(mx.array([[tok]], dtype=mx.int32), cache=cur_r)
+        cur_r = step_r.cache
+        np.testing.assert_allclose(
+            np.asarray(ver.logits[0, idx]), np.asarray(step_r.logits[0, 0]), rtol=2e-4, atol=2e-4
+        )
+        rolled = _rollback_cache(ver, len(prompt_ids) + idx + 1, idx)
+        assert rolled.fixed_capacity is True
+        assert rolled.length == len(prompt_ids) + idx + 1
+        # Continue with compiled decode on the zero-copy rolled-back fixed-capacity cache!
+        cont_v = v_rt.decode(mx.array([[10]], dtype=mx.int32), rolled)
+        cont_r = ref_rt(mx.array([[10]], dtype=mx.int32), cache=cur_r)
+        np.testing.assert_allclose(
+            np.asarray(cont_v.logits), np.asarray(cont_r.logits), rtol=2e-4, atol=2e-4
+        )

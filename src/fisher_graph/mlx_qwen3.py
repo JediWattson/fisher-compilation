@@ -141,6 +141,81 @@ def _get_gdn_metal_kernel(mx):
     return _GDN_METAL_KERNEL
 
 
+_GDN_METAL_SNAP_KERNEL = None
+
+
+def _get_gdn_snap_metal_kernel(mx):
+    global _GDN_METAL_SNAP_KERNEL
+    if _GDN_METAL_SNAP_KERNEL is not None:
+        return _GDN_METAL_SNAP_KERNEL
+    if not hasattr(mx, "fast") or not hasattr(mx, "metal") or not mx.metal.is_available():
+        return None
+    source = """
+        auto n = thread_position_in_grid.z;
+        auto b_idx = n / Hv;
+        auto hv_idx = n % Hv;
+        auto hk_idx = hv_idx / (Hv / Hk);
+        constexpr int n_per_t = Dk / 32;
+
+        auto q_ = q + b_idx * T * Hk * Dk + hk_idx * Dk;
+        auto k_ = k + b_idx * T * Hk * Dk + hk_idx * Dk;
+        auto v_ = v + b_idx * T * Hv * Dv + hv_idx * Dv;
+        y += b_idx * T * Hv * Dv + hv_idx * Dv;
+
+        auto dk_idx = thread_position_in_threadgroup.x;
+        auto dv_idx = thread_position_in_grid.y;
+
+        auto i_state = state_in + (n * Dv + dv_idx) * Dk;
+
+        float state[n_per_t];
+        for (int i = 0; i < n_per_t; ++i) {
+          auto s_idx = n_per_t * dk_idx + i;
+          state[i] = static_cast<float>(i_state[s_idx]);
+        }
+
+        auto g_ = g + b_idx * T * Hv;
+        auto beta_ = beta + b_idx * T * Hv;
+
+        for (int t = 0; t < T; ++t) {
+          float kv_mem = 0.0f;
+          for (int i = 0; i < n_per_t; ++i) {
+            auto s_idx = n_per_t * dk_idx + i;
+            state[i] = state[i] * g_[hv_idx];
+            kv_mem += state[i] * k_[s_idx];
+          }
+          kv_mem = simd_sum(kv_mem);
+
+          auto delta = (v_[dv_idx] - kv_mem) * beta_[hv_idx];
+
+          float out = 0.0f;
+          auto o_snap = state_snaps + ((t * BHv + n) * Dv + dv_idx) * Dk;
+          for (int i = 0; i < n_per_t; ++i) {
+            auto s_idx = n_per_t * dk_idx + i;
+            state[i] = state[i] + k_[s_idx] * delta;
+            o_snap[s_idx] = static_cast<StT>(state[i]);
+            out += state[i] * q_[s_idx];
+          }
+          out = simd_sum(out);
+          if (thread_index_in_simdgroup == 0) {
+            y[dv_idx] = static_cast<InT>(out);
+          }
+          q_ += Hk * Dk;
+          k_ += Hk * Dk;
+          v_ += Hv * Dv;
+          y += Hv * Dv;
+          g_ += Hv;
+          beta_ += Hv;
+        }
+    """
+    _GDN_METAL_SNAP_KERNEL = mx.fast.metal_kernel(
+        name="fisher_gated_delta_step_snaps",
+        input_names=["q", "k", "v", "g", "beta", "state_in", "T"],
+        output_names=["y", "state_snaps"],
+        source=source,
+    )
+    return _GDN_METAL_SNAP_KERNEL
+
+
 @dataclass(frozen=True)
 class MLXQwen3Cache:
     """Keys/values plus per-row physical validity and logical RoPE positions."""
@@ -149,10 +224,18 @@ class MLXQwen3Cache:
     position_ids: Any
     all_valid: bool = False
     fixed_capacity: bool = False
+    valid_length: int | None = None
 
     @property
     def length(self):
-        return self.attention_mask.shape[1]
+        return self.valid_length if self.valid_length is not None else self.attention_mask.shape[1]
+
+
+def _next_capacity(length):
+    cap = 256
+    while cap <= length + 2:
+        cap *= 2
+    return cap
 
 
 @dataclass(frozen=True)
@@ -180,14 +263,19 @@ class MLXQwen3:
             raise ValueError("Qwen3 requires at least one decoder layer")
         self._fast_cache: dict[str, Any] = {}
         self._routing_stats: dict[int, list[int]] = {}
+        self._last_routes: dict[int, bool] = {}
         self._frozen_routes: dict[int, bool] | None = None
-        self._decode_step = None
+        self._decode_steps: dict[tuple[tuple[int, bool], ...], Any] = {}
+        self._verify_steps: dict[tuple[tuple[int, bool], ...], Any] = {}
+        self._warmed_routes: set[tuple[tuple[int, bool], ...]] = set()
+        self._warmed_verify_routes: set[tuple[tuple[int, bool], ...]] = set()
         self._decode_step_failed = False
-        self._decode_step_warmed = False
-        self._fixed_length = 0
+        self._verify_step_failed = False
 
     def reset_routing_stats(self):
         self._routing_stats = {}
+        self._last_routes = {}
+        self._frozen_routes = None
 
     def with_parameters(self, updates, *, remove=(), layer_overrides=None):
         parameters = {k: v for k, v in self.parameters.items() if k not in remove}
@@ -534,10 +622,26 @@ class MLXQwen3:
             raise ValueError("attention_mask must describe only the current input tokens")
         if cache is not None and (cache.attention_mask.shape[0] != b or len(cache.key_values) != len(self.layers)):
             raise ValueError("cache batch/layer count mismatch")
+        if cache is not None and cache.fixed_capacity and (
+            b != 1
+            or not all_valid
+            or (cache.valid_length is not None and cache.valid_length + t > cache.attention_mask.shape[1])
+        ):
+            keep = cache.valid_length if cache.valid_length is not None else int(mx.sum(cache.attention_mask[0]).item())
+            dense_kv = tuple(
+                (kv[0][:, :, :keep], kv[1][:, :, :keep])
+                if (kv is not None and len(kv) == 2 and kv[0] is not None and kv[0].ndim == 4)
+                else kv
+                for kv in cache.key_values
+            )
+            cache = MLXQwen3Cache(
+                dense_kv, cache.attention_mask[:, :keep], cache.position_ids[:, :keep], cache.all_valid, False, None
+            )
         if position_ids is None:
             if all_valid:
                 if cache is not None and cache.fixed_capacity:
-                    positions = cache.attention_mask.astype(mx.int32).sum(axis=1, keepdims=True)
+                    start_pos = cache.attention_mask.astype(mx.int32).sum(axis=1, keepdims=True)
+                    positions = start_pos + mx.arange(t, dtype=mx.int32)[None, :]
                 else:
                     offset_pos = cache.length if cache is not None else 0
                     positions = mx.broadcast_to(mx.arange(offset_pos, offset_pos + t, dtype=mx.int32)[None, :], (b, t))
@@ -550,12 +654,12 @@ class MLXQwen3:
             if positions.shape != ids.shape or positions.dtype not in (mx.int32, mx.int64):
                 raise ValueError("position_ids must be integer and match input_ids")
         if cache is not None and cache.fixed_capacity:
-            # Fixed-capacity cache: write the current token's validity/position
-            # into its slot instead of growing the cache.
-            write = (mx.arange(cache.attention_mask.shape[1], dtype=positions.dtype)[None, :]
-                     == positions[:, -1:])
-            key_valid = cache.attention_mask | write
-            key_positions = mx.where(write, positions[:, -1:], cache.position_ids)
+            # Fixed-capacity cache: write the current tokens' validity/positions
+            # into their slots instead of growing the cache.
+            arange_cap = mx.arange(cache.attention_mask.shape[1], dtype=positions.dtype)[None, :]
+            in_window = (arange_cap >= positions[:, :1]) & (arange_cap <= positions[:, -1:])
+            key_valid = cache.attention_mask | in_window
+            key_positions = mx.where(in_window, arange_cap, cache.position_ids)
         else:
             key_valid = mx.concatenate((cache.attention_mask, valid), axis=1) if cache else valid
             key_positions = mx.concatenate((cache.position_ids, positions), axis=1) if cache else positions
@@ -575,6 +679,7 @@ class MLXQwen3:
             and mx.default_device() == mx.gpu
         )
         gdn_kernel = _get_gdn_metal_kernel(mx) if use_fast_kernel else None
+        gdn_snap_kernel = _get_gdn_snap_metal_kernel(mx) if (use_fast_kernel and capture_kv_states) else None
         fc = self._fast_cache if use_fast_kernel else None
 
         def fast_rms(x_val, key, spec):
@@ -680,6 +785,7 @@ class MLXQwen3:
                         # decode would), then merge super/full outputs via where.
                         per_tok_super = free_energy <= thr
                         take_supernode = False
+                        d_memb_cached = mx.softmax(neg_energy, axis=-1)
                         counts = self._routing_stats.setdefault(i, [0, 0])
                         n_super = int(mx.sum(per_tok_super).item())
                         counts[0] += n_super
@@ -687,6 +793,8 @@ class MLXQwen3:
                     else:
                         mean_fe = float(mx.mean(free_energy).item())
                         take_supernode = mean_fe <= thr
+                        if cache is None:
+                            self._last_routes[i] = take_supernode
                         counts = self._routing_stats.setdefault(i, [0, 0])
                         if take_supernode:
                             counts[0] += int(b * t)
@@ -758,19 +866,35 @@ class MLXQwen3:
                     else:
                         conv_state = mx.zeros((b, kernel_size - 1, conv_dim), dtype=qkv.dtype)
                         rec_state = None
-                    conv_in = mx.concatenate((conv_state, qkv), axis=1)
-                    new_conv_state = conv_in[:, -(kernel_size - 1):, :] if kernel_size > 1 else conv_state
-                    if t == 1 and fc is not None:
-                        ck_conv = ("conv_w_t", d, qkv.dtype)
-                        conv_wt = fc.get(ck_conv)
-                        if conv_wt is None:
-                            conv_wt = mx.contiguous(p[d + ".conv_weight"].reshape(conv_dim, kernel_size).T[None, :, :].astype(qkv.dtype))
-                            mx.eval(conv_wt)
-                            fc[ck_conv] = conv_wt
-                        conv_out = mx.sum(conv_in * conv_wt, axis=1, keepdims=True)
+                    conv_snaps_pre = None
+                    if per_tok_super is not None:
+                        conv_cur = conv_state
+                        conv_outs = []
+                        conv_snaps_pre = [] if kv_states is not None else None
+                        conv_wt = p[d + ".conv_weight"].reshape(conv_dim, kernel_size).T[None, :, :].astype(qkv.dtype)
+                        for s in range(t):
+                            win_in = mx.concatenate((conv_cur, qkv[:, s : s + 1, :]), axis=1)
+                            conv_outs.append(mx.sum(win_in * conv_wt, axis=1, keepdims=True))
+                            next_conv = win_in[:, -(kernel_size - 1):, :] if kernel_size > 1 else conv_cur
+                            conv_cur = mx.where(per_tok_super[:, s, None, None], conv_cur, next_conv)
+                            if conv_snaps_pre is not None:
+                                conv_snaps_pre.append(conv_cur)
+                        conv_out = mx.concatenate(conv_outs, axis=1)
+                        new_conv_state = conv_cur
                     else:
-                        conv_w = p[d + ".conv_weight"].reshape(conv_dim, kernel_size)
-                        conv_out = sum(conv_in[:, k_idx : k_idx + t, :] * conv_w[:, k_idx] for k_idx in range(kernel_size))
+                        conv_in = mx.concatenate((conv_state, qkv), axis=1)
+                        new_conv_state = conv_in[:, -(kernel_size - 1):, :] if kernel_size > 1 else conv_state
+                        if t == 1 and fc is not None:
+                            ck_conv = ("conv_w_t", d, qkv.dtype)
+                            conv_wt = fc.get(ck_conv)
+                            if conv_wt is None:
+                                conv_wt = mx.contiguous(p[d + ".conv_weight"].reshape(conv_dim, kernel_size).T[None, :, :].astype(qkv.dtype))
+                                mx.eval(conv_wt)
+                                fc[ck_conv] = conv_wt
+                            conv_out = mx.sum(conv_in * conv_wt, axis=1, keepdims=True)
+                        else:
+                            conv_w = p[d + ".conv_weight"].reshape(conv_dim, kernel_size)
+                            conv_out = sum(conv_in[:, k_idx : k_idx + t, :] * conv_w[:, k_idx] for k_idx in range(kernel_size))
                     if d + ".conv_bias" in p:
                         conv_out = conv_out + p[d + ".conv_bias"]
                     conv_f = conv_out.astype(mx.float32)
@@ -829,6 +953,7 @@ class MLXQwen3:
                         rec_state = mx.zeros((b, vh, vd, carrier_dim), dtype=mx.float32)
                     else:
                         rec_state = rec_state.astype(mx.float32)
+                    rec_snaps = None
                     if gdn_kernel is not None and not capture_kv_states and carrier_dim >= 32 and carrier_dim % 32 == 0:
                         y_kern, rec_state = gdn_kernel(
                             inputs=[q_rec.astype(qkv.dtype), k_rec.astype(qkv.dtype), v, g_decay, beta.astype(qkv.dtype), rec_state, t],
@@ -846,13 +971,32 @@ class MLXQwen3:
                             output_dtypes=[qkv.dtype, rec_state.dtype],
                         )
                         rec_out = observe(d + ".recurrent_out", y_kern.reshape(b, t, v_total)).reshape(b, t, vh, vd)
+                    elif gdn_snap_kernel is not None and per_tok_super is None and carrier_dim >= 32 and carrier_dim % 32 == 0:
+                        y_kern, rec_snaps = gdn_snap_kernel(
+                            inputs=[q_rec.astype(qkv.dtype), k_rec.astype(qkv.dtype), v, g_decay, beta.astype(qkv.dtype), rec_state, t],
+                            template=[
+                                ("InT", qkv.dtype),
+                                ("StT", rec_state.dtype),
+                                ("Dk", carrier_dim),
+                                ("Dv", vd),
+                                ("Hk", kh),
+                                ("Hv", vh),
+                                ("BHv", b * vh),
+                            ],
+                            grid=(32, vd, b * vh),
+                            threadgroup=(32, 4, 1),
+                            output_shapes=[(b, t, vh, vd), (t, b, vh, vd, carrier_dim)],
+                            output_dtypes=[qkv.dtype, rec_state.dtype],
+                        )
+                        rec_state = rec_snaps[-1]
+                        rec_out = observe(d + ".recurrent_out", y_kern.reshape(b, t, v_total)).reshape(b, t, vh, vd)
                     else:
                         q_rec, k_rec = q_rec.astype(mx.float32), k_rec.astype(mx.float32)
                         if vh // kh > 1:
                             q_rec = mx.repeat(q_rec, vh // kh, axis=2)
                             k_rec = mx.repeat(k_rec, vh // kh, axis=2)
                         v_f = v.astype(mx.float32)
-                        rec_snaps = [] if capture_kv_states else None
+                        rec_snaps_list = [] if capture_kv_states else None
                         ys = []
                         for step in range(t):
                             prev_rec = rec_state
@@ -869,20 +1013,21 @@ class MLXQwen3:
                                 rec_state = mx.where(
                                     per_tok_super[:, step, None, None, None],
                                     prev_rec, rec_state)
-                            if rec_snaps is not None:
-                                rec_snaps.append(rec_state)
+                            if rec_snaps_list is not None:
+                                rec_snaps_list.append(rec_state)
                             y_t = mx.sum(rec_state * q_t[:, :, None, :], axis=-1)
                             ys.append(y_t)
+                        if rec_snaps_list is not None:
+                            rec_snaps = mx.stack(rec_snaps_list, axis=0)
                         rec_out = observe(d + ".recurrent_out", mx.stack(ys, axis=1).astype(qkv.dtype).reshape(b, t, v_total)).reshape(b, t, vh, vd)
                     if kv_states is not None:
-                        conv_snaps = []
-                        prev_conv = conv_in[:, : kernel_size - 1] if kernel_size > 1 else conv_state
-                        for s in range(t):
-                            win = conv_in[:, s + 1 : s + kernel_size] if kernel_size > 1 else conv_state
-                            if per_tok_super is not None:
-                                win = mx.where(per_tok_super[:, s, None, None], prev_conv, win)
-                            conv_snaps.append(win)
-                            prev_conv = win
+                        if conv_snaps_pre is not None:
+                            conv_snaps = mx.stack(conv_snaps_pre, axis=0)
+                        else:
+                            conv_snaps = mx.stack([
+                                conv_in[:, s + 1 : s + kernel_size] if kernel_size > 1 else conv_state
+                                for s in range(t)
+                            ], axis=0)
                         kv_states[i] = (conv_snaps, rec_snaps)
                     new_kv.append((new_conv_state, rec_state))
                     normed_out = fast_rms(rec_out, d + ".norm_weight", dc["norm"])
@@ -968,9 +1113,12 @@ class MLXQwen3:
                 v = linear(coords, a + ".v_weight", a + ".v_bias").reshape(b, t, kh, d).transpose(0, 2, 1, 3)
                 d_rot = int(ac.get("rotary_dimension", d))
                 offset = cache.length if cache else 0
-                if use_fast_kernel and position_ids is None and ac["rope_factor"] == 1.0:
-                    q = mx.fast.rope(q, d_rot, traditional=False, base=ac["theta"], scale=1.0, offset=offset)
-                    k = mx.fast.rope(k, d_rot, traditional=False, base=ac["theta"], scale=1.0, offset=offset)
+                if use_fast_kernel and ac["rope_factor"] == 1.0 and (
+                    position_ids is None or (cache is not None and cache.fixed_capacity and b == 1)
+                ):
+                    rope_offset = positions[0, 0] if (cache is not None and cache.fixed_capacity) else offset
+                    q = mx.fast.rope(q, d_rot, traditional=False, base=ac["theta"], scale=1.0, offset=rope_offset)
+                    k = mx.fast.rope(k, d_rot, traditional=False, base=ac["theta"], scale=1.0, offset=rope_offset)
                 else:
                     inv = ac["theta"] ** (-mx.arange(0, d_rot, 2, dtype=mx.float32) / d_rot)
                     freqs = positions.astype(mx.float32)[..., None] * inv / ac["rope_factor"]
@@ -984,11 +1132,9 @@ class MLXQwen3:
 
                     q, k = rotary(q), rotary(k)
                 if cache and cache.fixed_capacity:
-                    cap_dim = cache.key_values[i][0].shape[2]
-                    slot = (mx.arange(cap_dim, dtype=positions.dtype)
-                            == positions[0, -1]).reshape(1, 1, cap_dim, 1)
-                    k = mx.where(slot, k, cache.key_values[i][0])
-                    v = mx.where(slot, v, cache.key_values[i][1])
+                    start_pos = positions[0, :1]
+                    k = mx.slice_update(cache.key_values[i][0], k, start_pos, axes=(2,))
+                    v = mx.slice_update(cache.key_values[i][1], v, start_pos, axes=(2,))
                 elif cache:
                     k = mx.concatenate((cache.key_values[i][0], k), axis=2)
                     v = mx.concatenate((cache.key_values[i][1], v), axis=2)
@@ -996,9 +1142,9 @@ class MLXQwen3:
                 if use_fast_kernel and ac["logit_softcap"] is None and ac["window_size"] is None:
                     if cache is not None and cache.fixed_capacity:
                         keep = (mx.arange(k.shape[2], dtype=positions.dtype)[None, :]
-                                <= positions[:, -1:])
+                                <= positions[0, :, None])
                         sdpa_mask = (mx.where(keep, 0.0, -1e30)
-                                     .astype(k.dtype)[:, None, None, :])
+                                     .astype(k.dtype)[None, None, :, :])
                     else:
                         sdpa_mask = "causal" if t > 1 else None
                     raw_context = mx.fast.scaled_dot_product_attention(
@@ -1134,11 +1280,16 @@ class MLXQwen3:
             raise ValueError(f"Unknown perturbation sites: {sorted(set(perturbations) - seen)}")
         if capture_sites and capture_sites - set(captures):
             raise ValueError(f"Unknown capture sites: {sorted(capture_sites - set(captures))}")
-        return MLXQwen3Output(logits, x, captures,
-                              MLXQwen3Cache(tuple(new_kv), key_valid, key_positions, all_valid),
-                              kv_states)
+        out_fixed = bool(cache is not None and cache.fixed_capacity)
+        out_valid_len = (cache.valid_length + t) if (out_fixed and cache.valid_length is not None) else None
+        return MLXQwen3Output(
+            logits, x, captures,
+            MLXQwen3Cache(tuple(new_kv), key_valid, key_positions, all_valid, out_fixed, out_valid_len),
+            kv_states,
+        )
 
     def prefill(self, input_ids, **kwargs):
+        self._frozen_routes = None
         return self(input_ids, **kwargs)
 
     def _freeze_routes(self):
@@ -1146,8 +1297,8 @@ class MLXQwen3:
 
         mx.compile bakes control flow at trace time, so the per-token
         ``.item()`` gate cannot live inside the compiled step. The frozen
-        decision per gated layer is taken from accumulated routing stats
-        (the prompt prefill's batch-mean verdict).
+        decision per gated layer is taken from the latest prefill verdict
+        (falling back to accumulated routing stats if needed).
         """
         if self._frozen_routes is None:
             self._frozen_routes = {}
@@ -1158,33 +1309,64 @@ class MLXQwen3:
                 d = f"deltanet.{i}"
                 if d + ".qkv_weight" not in p or d + ".energy_threshold" not in p:
                     continue
-                counts = self._routing_stats.get(i)
-                self._frozen_routes[i] = bool(counts and counts[0] >= counts[1])
+                if i in self._last_routes:
+                    self._frozen_routes[i] = bool(self._last_routes[i])
+                else:
+                    counts = self._routing_stats.get(i)
+                    self._frozen_routes[i] = bool(counts and counts[0] >= counts[1])
 
     def _ensure_decode_step(self):
         if self._decode_step_failed:
             return None
-        if self._decode_step is None:
-            self._freeze_routes()
+        self._freeze_routes()
+        route_key = tuple(sorted((self._frozen_routes or {}).items()))
+        step = self._decode_steps.get(route_key)
+        if step is None:
             mx = _core()
 
-            def step(ids, key_values, attention_mask, position_ids, cur_pos):
+            def compiled_step(ids, key_values, attention_mask, position_ids, cur_pos):
                 out = self(ids, cache=MLXQwen3Cache(key_values, attention_mask,
                                                     position_ids, True, True),
                            position_ids=cur_pos)
                 cache = out.cache
-                return out.logits, cache.key_values, cache.attention_mask, cache.position_ids
+                return out.logits, out.hidden_states, cache.key_values, cache.attention_mask, cache.position_ids
 
-            self._decode_step = mx.compile(step)
-        return self._decode_step
+            step = mx.compile(compiled_step)
+            self._decode_steps[route_key] = step
+        return step
+
+    def _ensure_verify_step(self):
+        if self._verify_step_failed:
+            return None
+        self._freeze_routes()
+        route_key = tuple(sorted((self._frozen_routes or {}).items()))
+        step = self._verify_steps.get(route_key)
+        if step is None:
+            mx = _core()
+
+            def compiled_verify(ids, key_values, attention_mask, position_ids, cur_positions):
+                out = self(ids, cache=MLXQwen3Cache(key_values, attention_mask,
+                                                    position_ids, True, True),
+                           position_ids=cur_positions, capture_kv_states=True)
+                cache = out.cache
+                return out.logits, out.hidden_states, cache.key_values, cache.attention_mask, cache.position_ids, out.kv_states
+
+            step = mx.compile(compiled_verify)
+            self._verify_steps[route_key] = step
+        return step
 
     def _pad_cache(self, cache, capacity):
         """Grow a running cache into a fixed-capacity buffer for compiled decode."""
         mx = _core()
-        length = cache.length
-        if capacity < length + 1:
-            capacity = length + 1
-        pad = capacity - length
+        buf_len = cache.attention_mask.shape[1]
+        valid_len = (
+            cache.valid_length
+            if cache.valid_length is not None
+            else (int(mx.sum(cache.attention_mask[0]).item()) if cache.fixed_capacity else buf_len)
+        )
+        if capacity < buf_len + 1:
+            capacity = buf_len + 1
+        pad = capacity - buf_len
         padded = []
         for kv in cache.key_values:
             if kv is not None and len(kv) == 2 and kv[0] is not None and kv[0].ndim == 4:
@@ -1201,7 +1383,7 @@ class MLXQwen3:
             (cache.position_ids, mx.zeros((cache.position_ids.shape[0], pad),
                                           dtype=cache.position_ids.dtype)),
             axis=1)
-        return MLXQwen3Cache(tuple(padded), mask, pos, cache.all_valid, True)
+        return MLXQwen3Cache(tuple(padded), mask, pos, cache.all_valid, True, valid_len)
 
     def decode(self, input_ids, cache, **kwargs):
         mx = _core()
@@ -1219,29 +1401,90 @@ class MLXQwen3:
         if clean and getattr(cache, "all_valid", False) and mx.default_device() == mx.gpu:
             ids = mx.array(input_ids) if not isinstance(input_ids, mx.array) else input_ids
             if ids.ndim == 2 and ids.shape == (1, 1):
-                # The first clean decode runs eagerly to populate _fast_cache;
-                # those mx.eval calls are illegal inside a compile trace.
-                step = self._ensure_decode_step() if self._decode_step_warmed else None
-                if step is None:
-                    self._decode_step_warmed = True
+                self._freeze_routes()
+                route_key = tuple(sorted((self._frozen_routes or {}).items()))
+                # The first clean decode for a route configuration runs eagerly
+                # to populate _fast_cache; mx.eval is illegal inside a trace.
+                if route_key not in self._warmed_routes:
+                    self._warmed_routes.add(route_key)
+                    self._warmed_verify_routes.add(route_key)
                 else:
-                    try:
-                        if not cache.fixed_capacity:
-                            self._fixed_length = cache.length
-                            cache = self._pad_cache(cache, max(2 * self._fixed_length, 256))
-                        elif self._fixed_length + 2 >= cache.attention_mask.shape[1]:
-                            cache = self._pad_cache(cache, cache.attention_mask.shape[1] * 2)
-                        # Next position = count of valid slots (sequential decode).
-                        cur_pos = cache.attention_mask.astype(mx.int32).sum(axis=1, keepdims=True)
-                        logits, key_values, mask, pos = step(
-                            ids, cache.key_values, cache.attention_mask,
-                            cache.position_ids, cur_pos)
-                        self._fixed_length += 1
-                        for i, route in (self._frozen_routes or {}).items():
-                            self._routing_stats.setdefault(i, [0, 0])[0 if route else 1] += 1
-                        return MLXQwen3Output(logits, logits, {},
-                                              MLXQwen3Cache(key_values, mask, pos, True, True))
-                    except Exception:
-                        self._decode_step = None
-                        self._decode_step_failed = True
+                    step = self._ensure_decode_step()
+                    if step is not None:
+                        orig_cache = cache
+                        try:
+                            valid_len = (
+                                cache.valid_length
+                                if cache.valid_length is not None
+                                else (int(mx.sum(cache.attention_mask[0]).item()) if cache.fixed_capacity else cache.length)
+                            )
+                            if not cache.fixed_capacity:
+                                cache = self._pad_cache(cache, _next_capacity(valid_len))
+                            elif valid_len + 2 >= cache.attention_mask.shape[1]:
+                                cache = self._pad_cache(cache, _next_capacity(valid_len))
+                            cur_pos = mx.array([[valid_len]], dtype=mx.int32)
+                            logits, hidden, key_values, mask, pos = step(
+                                ids, cache.key_values, cache.attention_mask,
+                                cache.position_ids, cur_pos)
+                            for i, route in (self._frozen_routes or {}).items():
+                                self._routing_stats.setdefault(i, [0, 0])[0 if route else 1] += 1
+                            return MLXQwen3Output(
+                                logits, hidden, {},
+                                MLXQwen3Cache(key_values, mask, pos, True, True, valid_len + 1),
+                            )
+                        except Exception:
+                            self._decode_steps.clear()
+                            self._decode_step_failed = True
+                            cache = orig_cache
         return self(input_ids, cache=cache, **kwargs)
+
+    def verify(self, input_ids, cache, **kwargs):
+        """Multi-token speculative verify pass with compiled fixed-capacity KV + DeltaNet snapshots."""
+        mx = _core()
+        clean = (
+            kwargs.get("parameters") is None
+            and kwargs.get("attention_mask") is None
+            and kwargs.get("position_ids") is None
+            and kwargs.get("transports") is None
+            and not kwargs.get("capture")
+            and not kwargs.get("capture_sites")
+            and not kwargs.get("perturbations")
+            and not kwargs.get("muted_sites")
+            and not kwargs.get("muted_charts")
+        )
+        if clean and getattr(cache, "all_valid", False) and mx.default_device() == mx.gpu:
+            ids = mx.array(input_ids) if not isinstance(input_ids, mx.array) else input_ids
+            if ids.ndim == 2 and ids.shape[0] == 1 and ids.shape[1] >= 1:
+                t = ids.shape[1]
+                self._freeze_routes()
+                route_key = tuple(sorted((self._frozen_routes or {}).items()))
+                valid_len = (
+                    cache.valid_length
+                    if cache.valid_length is not None
+                    else (int(mx.sum(cache.attention_mask[0]).item()) if cache.fixed_capacity else cache.length)
+                )
+                if route_key not in self._warmed_verify_routes:
+                    self._warmed_verify_routes.add(route_key)
+                else:
+                    step = self._ensure_verify_step()
+                    if step is not None:
+                        orig_cache = cache
+                        try:
+                            if not cache.fixed_capacity:
+                                cache = self._pad_cache(cache, _next_capacity(valid_len + t))
+                            elif valid_len + t + 1 >= cache.attention_mask.shape[1]:
+                                cache = self._pad_cache(cache, _next_capacity(valid_len + t))
+                            cur_positions = mx.arange(valid_len, valid_len + t, dtype=mx.int32)[None, :]
+                            logits, hidden, key_values, mask, pos, kv_states = step(
+                                ids, cache.key_values, cache.attention_mask,
+                                cache.position_ids, cur_positions)
+                            return MLXQwen3Output(
+                                logits, hidden, {},
+                                MLXQwen3Cache(key_values, mask, pos, True, True, valid_len + t),
+                                kv_states,
+                            )
+                        except Exception:
+                            self._verify_steps.clear()
+                            self._verify_step_failed = True
+                            cache = orig_cache
+        return self(input_ids, cache=cache, capture_kv_states=True, **kwargs)

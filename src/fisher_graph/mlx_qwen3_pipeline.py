@@ -789,11 +789,11 @@ _PRESET_PROMPTS = (
 )
 
 
-def _sample_next_token(logits_np, context_ids, *, temperature, top_p, repetition_penalty):
+def _sampling_probs(logits_np, context_ids, *, temperature, top_p, repetition_penalty):
     import numpy as np
 
     logits = logits_np.astype(np.float64).copy()
-    if repetition_penalty != 1.0:
+    if repetition_penalty != 1.0 and len(context_ids) > 0:
         seen = np.unique(context_ids)
         vals = logits[seen]
         logits[seen] = np.where(vals > 0.0, vals / repetition_penalty, vals * repetition_penalty)
@@ -809,11 +809,23 @@ def _sample_next_token(logits_np, context_ids, *, temperature, top_p, repetition
         mask = np.zeros_like(probs)
         mask[keep] = probs[keep]
         probs = mask / mask.sum()
+    return probs
+
+
+def _sample_next_token(logits_np, context_ids, *, temperature, top_p, repetition_penalty):
+    import numpy as np
+
+    probs = _sampling_probs(
+        logits_np, context_ids,
+        temperature=temperature, top_p=top_p, repetition_penalty=repetition_penalty,
+    )
     return int(np.random.choice(len(probs), p=probs))
 
 
 def _ngram_draft(context, k):
     """Prompt-lookup draft: the continuation of the last matching n-gram."""
+    if k <= 0:
+        return []
     for n in range(min(8, len(context) - 1), 1, -1):
         tail = context[-n:]
         for i in range(len(context) - n - 1, -1, -1):
@@ -828,7 +840,8 @@ def _dense_cache(cache):
     import mlx.core as mx
     if not getattr(cache, "fixed_capacity", False):
         return cache
-    keep = int(mx.sum(cache.attention_mask[0]).item())
+    valid_len = getattr(cache, "valid_length", None)
+    keep = int(valid_len) if valid_len is not None else int(mx.sum(cache.attention_mask[0]).item())
     new_kv = []
     for kv in cache.key_values:
         if kv is None:
@@ -842,19 +855,32 @@ def _dense_cache(cache):
 
 
 def _rollback_cache(out, keep, snap_idx):
-    """Truncate an eager verify cache to `keep` positions; DeltaNet state at snap_idx."""
+    """Truncate a verify cache to `keep` positions; DeltaNet state at snap_idx."""
     kv_states = out.kv_states or {}
+    fixed = bool(getattr(out.cache, "fixed_capacity", False))
     new_kv = []
     for i, kv in enumerate(out.cache.key_values):
         if kv is None:
             new_kv.append(None)
         elif kv[0] is not None and kv[0].ndim == 4:
-            new_kv.append((kv[0][:, :, :keep], kv[1][:, :, :keep]))
+            new_kv.append(kv if fixed else (kv[0][:, :, :keep], kv[1][:, :, :keep]))
         elif kv_states.get(i) is not None:
             conv_snaps, rec_snaps = kv_states[i]
             new_kv.append((conv_snaps[snap_idx], rec_snaps[snap_idx]))
         else:
             new_kv.append(kv)
+    if fixed:
+        import mlx.core as mx
+        cap_dim = out.cache.attention_mask.shape[1]
+        keep_mask = (mx.arange(cap_dim, dtype=mx.int32) < keep)[None, :]
+        return type(out.cache)(
+            tuple(new_kv),
+            out.cache.attention_mask & keep_mask,
+            out.cache.position_ids,
+            out.cache.all_valid,
+            True,
+            keep,
+        )
     return type(out.cache)(tuple(new_kv), out.cache.attention_mask[:, :keep],
                            out.cache.position_ids[:, :keep], out.cache.all_valid)
 
@@ -895,39 +921,72 @@ def _greedy_continuation(runtime, tokenizer, ids, *, max_new_tokens, ignore_eos=
     decode_start = time.perf_counter()
     generated = []
     emitted = ""
-    if not (temperature and temperature > 0.0):
-        next_tok = mx.argmax(output.logits[:, -1:], axis=-1)
-        mx.async_eval(next_tok)
+    runtime.spec_stats = None
+
+    def commit_token(tok):
+        nonlocal emitted
+        generated.append(tok)
+        if emit is not None:
+            text_now = tokenizer.decode(generated, skip_special_tokens=True)
+            if len(text_now) > len(emitted):
+                emit(text_now[len(emitted):])
+            emitted = text_now
+        return (not ignore_eos and tok == tokenizer.eos_token_id) or len(generated) >= max_new_tokens
+
+    sampling = bool(temperature and temperature > 0.0)
+    if spec_draft and spec_draft > 0:
+        spec_stats = {"rounds": 0, "proposed": 0, "accepted": 0, "fallback": 0}
+        runtime.spec_stats = spec_stats
+        if hasattr(runtime, "_freeze_routes") and not getattr(runtime, "_frozen_routes", None):
+            # Pin the same route decisions the compiled decode would use so
+            # verify rounds and fallback decodes share identical semantics.
+            runtime._freeze_routes()
         cache = output.cache
-        if spec_draft and spec_draft > 0:
-            spec_stats = {"rounds": 0, "proposed": 0, "accepted": 0, "fallback": 0}
-            runtime.spec_stats = spec_stats
-            if hasattr(runtime, "_freeze_routes") and not getattr(runtime, "_frozen_routes", None):
-                # Pin the same route decisions the compiled decode would use so
-                # verify rounds and fallback decodes share identical semantics.
-                runtime._freeze_routes()
-            while len(generated) < max_new_tokens:
-                pending = int(next_tok.item())
-                draft = _ngram_draft(list(ids) + generated + [pending], spec_draft)
-                if not draft:
-                    spec_stats["fallback"] += 1
-                    next_out = runtime.decode(
-                        next_tok, cache,
-                        muted_sites=muted_sites, muted_charts=muted_charts,
+        if sampling:
+            pending_tok = _sample_next_token(
+                logits_np, ids,
+                temperature=temperature, top_p=top_p, repetition_penalty=repetition_penalty,
+            )
+            next_tok = None
+        else:
+            next_tok = mx.argmax(output.logits[:, -1:], axis=-1)
+            mx.async_eval(next_tok)
+            pending_tok = None
+        while len(generated) < max_new_tokens:
+            pending = pending_tok if sampling else int(next_tok.item())
+            if (not ignore_eos and pending == tokenizer.eos_token_id) or len(generated) + 1 >= max_new_tokens:
+                commit_token(pending)
+                break
+            k = min(spec_draft, max_new_tokens - len(generated) - 1)
+            draft = _ngram_draft(list(ids) + generated + [pending], k)
+            if not draft:
+                spec_stats["fallback"] += 1
+                tok_arr = mx.array([[pending]], dtype=mx.int32) if sampling else next_tok
+                next_out = runtime.decode(
+                    tok_arr, cache,
+                    muted_sites=muted_sites, muted_charts=muted_charts,
+                )
+                if sampling:
+                    commit_token(pending)
+                    step_logits = np.asarray(next_out.logits[0, -1].astype(mx.float32))
+                    pending_tok = _sample_next_token(
+                        step_logits, list(ids) + generated,
+                        temperature=temperature, top_p=top_p, repetition_penalty=repetition_penalty,
                     )
+                else:
                     next_tok = mx.argmax(next_out.logits[:, -1:], axis=-1)
                     mx.async_eval(next_tok, next_out.cache.key_values)
-                    generated.append(pending)
-                    cache = next_out.cache
-                    if emit is not None:
-                        text_now = tokenizer.decode(generated, skip_special_tokens=True)
-                        if len(text_now) > len(emitted):
-                            emit(text_now[len(emitted):])
-                        emitted = text_now
-                    if not ignore_eos and pending == tokenizer.eos_token_id:
-                        break
-                    continue
-                candidates = [pending] + draft
+                    commit_token(pending)
+                cache = next_out.cache
+                continue
+            candidates = [pending] + draft
+            if hasattr(runtime, "verify"):
+                base_len = cache.length
+                verify = runtime.verify(
+                    mx.array([candidates], dtype=mx.int32), cache,
+                    muted_sites=muted_sites, muted_charts=muted_charts,
+                )
+            else:
                 vcache = _dense_cache(cache)
                 base_len = vcache.length
                 verify = runtime(
@@ -935,68 +994,88 @@ def _greedy_continuation(runtime, tokenizer, ids, *, max_new_tokens, ignore_eos=
                     muted_sites=muted_sites, muted_charts=muted_charts,
                     capture_kv_states=True,
                 )
+            if sampling:
+                v_logits = np.asarray(verify.logits[0].astype(mx.float32))
+                accepted = 0
+                ctx = list(ids) + generated + [pending]
+                bonus_tok = None
+                for j, d_tok in enumerate(draft):
+                    probs = _sampling_probs(
+                        v_logits[j], ctx,
+                        temperature=temperature, top_p=top_p, repetition_penalty=repetition_penalty,
+                    )
+                    if np.random.random() < probs[d_tok]:
+                        accepted += 1
+                        ctx.append(d_tok)
+                        if not ignore_eos and d_tok == tokenizer.eos_token_id:
+                            break
+                    else:
+                        rem = probs.copy()
+                        rem[d_tok] = 0.0
+                        rem_sum = rem.sum()
+                        bonus_tok = int(np.random.choice(len(rem), p=rem / rem_sum)) if rem_sum > 0.0 else d_tok
+                        break
+                if bonus_tok is None and len(generated) + accepted + 1 < max_new_tokens:
+                    probs = _sampling_probs(
+                        v_logits[accepted], ctx,
+                        temperature=temperature, top_p=top_p, repetition_penalty=repetition_penalty,
+                    )
+                    bonus_tok = int(np.random.choice(len(probs), p=probs))
+            else:
                 preds = np.asarray(mx.argmax(verify.logits[0], axis=-1))
                 accepted = 0
                 while (accepted < len(draft)
                        and int(preds[accepted]) == candidates[accepted + 1]):
                     accepted += 1
-                spec_stats["rounds"] += 1
-                spec_stats["proposed"] += len(draft)
-                spec_stats["accepted"] += accepted
-                committed = candidates[:accepted + 1]
-                cache = _rollback_cache(verify, base_len + accepted + 1, accepted)
-                mx.async_eval(cache.key_values)
-                done = False
-                for tok in committed:
-                    generated.append(tok)
-                    if emit is not None:
-                        text_now = tokenizer.decode(generated, skip_special_tokens=True)
-                        if len(text_now) > len(emitted):
-                            emit(text_now[len(emitted):])
-                        emitted = text_now
-                    if not ignore_eos and tok == tokenizer.eos_token_id:
-                        done = True
+                    if not ignore_eos and candidates[accepted] == tokenizer.eos_token_id:
                         break
-                if done:
+                bonus_tok = int(preds[accepted])
+            spec_stats["rounds"] += 1
+            spec_stats["proposed"] += len(draft)
+            spec_stats["accepted"] += accepted
+            for i, route in (getattr(runtime, "_frozen_routes", None) or {}).items():
+                runtime._routing_stats.setdefault(i, [0, 0])[0 if route else 1] += accepted + 1
+            done = False
+            for tok in candidates[:accepted + 1]:
+                if commit_token(tok):
+                    done = True
                     break
-                next_tok = mx.array([[int(preds[accepted])]], dtype=mx.int32)
-        else:
-            for step in range(max_new_tokens):
-                if step + 1 < max_new_tokens:
-                    next_out = runtime.decode(
-                        next_tok,
-                        cache,
-                        muted_sites=muted_sites,
-                        muted_charts=muted_charts,
-                    )
-                    cand_tok = mx.argmax(next_out.logits[:, -1:], axis=-1)
-                    mx.async_eval(cand_tok, next_out.cache.key_values)
-                token = int(next_tok.item())
-                generated.append(token)
-                if emit is not None:
-                    text_now = tokenizer.decode(generated, skip_special_tokens=True)
-                    if len(text_now) > len(emitted):
-                        emit(text_now[len(emitted):])
-                    emitted = text_now
-                if not ignore_eos and token == tokenizer.eos_token_id:
-                    break
-                if step + 1 < max_new_tokens:
-                    next_tok, cache = cand_tok, next_out.cache
+            if done:
+                break
+            cache = _rollback_cache(verify, base_len + accepted + 1, accepted)
+            mx.async_eval(cache.key_values)
+            if sampling:
+                pending_tok = bonus_tok
+            else:
+                next_tok = mx.array([[bonus_tok]], dtype=mx.int32)
+    elif not sampling:
+        next_tok = mx.argmax(output.logits[:, -1:], axis=-1)
+        mx.async_eval(next_tok)
+        cache = output.cache
+        for step in range(max_new_tokens):
+            if step + 1 < max_new_tokens:
+                next_out = runtime.decode(
+                    next_tok,
+                    cache,
+                    muted_sites=muted_sites,
+                    muted_charts=muted_charts,
+                )
+                cand_tok = mx.argmax(next_out.logits[:, -1:], axis=-1)
+                mx.async_eval(cand_tok, next_out.cache.key_values)
+            token = int(next_tok.item())
+            if commit_token(token):
+                break
+            if step + 1 < max_new_tokens:
+                next_tok, cache = cand_tok, next_out.cache
     else:
         for step in range(max_new_tokens):
-            logits_np = np.asarray(output.logits[0, -1].astype(mx.float32))
+            step_logits = logits_np if step == 0 else np.asarray(output.logits[0, -1].astype(mx.float32))
             token = _sample_next_token(
-                logits_np, ids + generated,
+                step_logits, list(ids) + generated,
                 temperature=temperature, top_p=top_p,
                 repetition_penalty=repetition_penalty,
             )
-            generated.append(token)
-            if emit is not None:
-                text_now = tokenizer.decode(generated, skip_special_tokens=True)
-                if len(text_now) > len(emitted):
-                    emit(text_now[len(emitted):])
-                emitted = text_now
-            if not ignore_eos and token == tokenizer.eos_token_id:
+            if commit_token(token):
                 break
             if step + 1 < max_new_tokens:
                 output = runtime.decode(
@@ -1292,6 +1371,7 @@ def _interactive(args):
     temperature = float(args.temperature)
     top_p = float(args.top_p)
     rep_penalty = float(args.repetition_penalty)
+    spec_draft = int(getattr(args, "draft", 0) or 0)
     muted_sites = {f"attention.{l}.delta" for l in (args.mute_attn_layer or ())} | {
         f"mlp.{l}.delta" for l in (args.mute_mlp_layer or ())
     } | {f"deltanet.{l}.delta" for l in (getattr(args, "mute_deltanet_layer", None) or ())}
@@ -1389,6 +1469,13 @@ def _interactive(args):
         decode_tps = max(len(gen_ids) - 1, 1) / max(decode_s, 1e-6)
         mode = "greedy" if not temperature else f"T={temperature}/top-p={top_p}/pen={rep_penalty}"
         top_str = " · ".join(f"{t!r}:{p:.1f}%" for t, p, _ in top5[:5])
+        s_stats = getattr(runtime, "spec_stats", None)
+        spec_str = None
+        if s_stats:
+            prop = s_stats["proposed"]
+            acc = s_stats["accepted"]
+            pct = (100.0 * acc / prop) if prop else 0.0
+            spec_str = f"rounds {s_stats['rounds']} · accepted {acc}/{prop} ({pct:.0f}%) · fallback {s_stats['fallback']}"
         if not A.enabled:
             if debug_on:
                 if echo is not None:
@@ -1403,6 +1490,8 @@ def _interactive(args):
                     print(f"[{tag}]    {text!r}  ({len(gen_ids)} tok in {elapsed:.2f}s | prompt {prompt_tps:.1f} tok/s | decode {decode_tps:.1f} tok/s) [{mode}]")
                 print(f"[top-5]    {top_str}")
                 print(f"[macs]     {_macs_str(ctx_tok)}")
+                if spec_str is not None:
+                    print(f"[spec]     {spec_str}")
             elif not stream_on:
                 print(f"\n{text}")
             return
@@ -1422,6 +1511,8 @@ def _interactive(args):
                 _stat("mutes", _mutes_str())
             _stat("top-5", top_str)
             _stat("macs", _macs_str(ctx_tok))
+            if spec_str is not None:
+                _stat("spec", spec_str)
 
     def run_one(raw_text: str, *, show_prompt=False):
         ids = encode_prompt(raw_text)
@@ -1447,7 +1538,7 @@ def _interactive(args):
             repetition_penalty=rep_penalty,
             emit=stream.feed if stream is not None else None,
             return_timing_breakdown=True,
-            spec_draft=getattr(args, "draft", 0) or 0,
+            spec_draft=spec_draft,
         )
         _finish_turn(
             "model", plain_tag="compiled", text=text, gen_ids=gen_ids, top5=top5,
@@ -1528,7 +1619,7 @@ def _interactive(args):
             repetition_penalty=rep_penalty,
             emit=stream.feed if stream is not None else None,
             return_timing_breakdown=True,
-            spec_draft=getattr(args, "draft", 0) or 0,
+            spec_draft=spec_draft,
         )
         chat_history.append({"role": "assistant", "content": text_resp})
         chat_ctx_tokens = len(ids) + len(gen_ids)
@@ -1618,11 +1709,12 @@ def _interactive(args):
             _kv("charts", f"deltanet {chart_deltanets}{gated}")
     _kv("mode", f"chat {_flag(chat_on)} · stream {_flag(stream_on)} · xray {_flag(xray_on)} · debug {_flag(debug_on)}")
     samp = "greedy" if not temperature else f"T={temperature} top-p={top_p} pen={rep_penalty}"
-    _kv("sampling", f"{samp} · max-new {max_new_tokens}")
+    draft_str = f" · draft {spec_draft}" if spec_draft > 0 else ""
+    _kv("sampling", f"{samp} · max-new {max_new_tokens}{draft_str}")
     if muted_sites or muted_charts:
         _kv("mutes", _mutes_str())
     _kv("commands", "/xray /chat /stream /debug /context /reset /tokens N /temp F /topp F")
-    _kv("", "/penalty F /macs /preset /unmute /mute attn|mlp|deltanet L /mute chart L C /quit")
+    _kv("", "/penalty F /draft N /macs /preset /unmute /mute attn|mlp|deltanet L /mute chart L C /quit")
     print(A.gray("  " + "─" * (_RULE_W - 2)))
 
     while True:
@@ -1718,6 +1810,14 @@ def _interactive(args):
                 _harness(f"repetition_penalty = {rep_penalty}")
             except (ValueError, IndexError, AssertionError):
                 _harness("usage: /penalty <float>=1.0, e.g. /penalty 1.15")
+            continue
+        if line.startswith("/draft "):
+            parts = line.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                spec_draft = int(parts[1])
+                _harness(f"spec_draft = {spec_draft} ({'off' if spec_draft == 0 else 'n-gram speculative'})")
+            else:
+                _harness("usage: /draft <nonnegative_int> (0 = off)")
             continue
         if line.startswith("/mute "):
             parts = line.split()
